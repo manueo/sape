@@ -43,7 +43,7 @@ class CoreTests(unittest.TestCase):
         root=self.dst/'CRATE_EXPORT';root.mkdir()
         (root/'.crate-export.json').write_text(json.dumps({'format':1,'tracks':{},'playlists':{}}))
         out=c.portable_export(self.db,self.dst,[pid])
-        self.assertEqual(Path(out['path']),root)
+        self.assertEqual(Path(out['path']),root.resolve())  # macOS: /var -> /private/var
         self.assertFalse((self.dst/'SAPE_EXPORT').exists())
     def test_migration(self):
         from app import migrate_library

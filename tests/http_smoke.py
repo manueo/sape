@@ -20,7 +20,12 @@ with tempfile.TemporaryDirectory() as tmp:
     time.sleep(.1)
    raise RuntimeError('timeout')
   r=wait(api('import',{'paths':[str(music)]}));assert r['added']==2,r
-  ts=api('state')['tracks'];assert len(ts)==2 and {t['compatibility'] for t in ts}=={'ok','convert'},ts
+  st=api('state');ts=st['tracks'];assert len(ts)==2 and {t['compatibility'] for t in ts}=={'ok','convert'},ts
+  if st['analysis_available']:
+   an=wait(api('analyze',{'ids':r['ids'],'range':'auto'}));assert an['analyzed']==2,an
+   w=api('analysis/'+str(r['ids'][0]));assert len(w['overview'])>0 and w['lufs'] is not None,w
+   assert all(t['analysis']=='ok' for t in api('state')['tracks'])
+  else: print('Analyse übersprungen:',st['analysis_hint'])
   pid=api('playlist',{'name':'Test'})['id'];api('add',{'id':pid,'ids':r['ids']})
   api('edit',{'id':r['ids'][0],'fields':{'bpm':'142.5','energy':'4','tags':'acid'}})
   api('order',{'id':pid,'ids':r['ids'][::-1]})
@@ -32,6 +37,6 @@ with tempfile.TemporaryDirectory() as tmp:
   with urllib.request.urlopen(req) as resp:assert resp.status==206 and len(resp.read())==100
   assert api('quit',{})['stopped']
   p.wait(timeout=10)
-  print('HTTP API + import + playlist + edit + order + audio range + converted incremental export + clean shutdown: PASS')
+  print('HTTP API + import + analysis + playlist + edit + order + audio range + converted incremental export + clean shutdown: PASS')
  finally:
   if p.poll() is None:p.terminate();p.wait()

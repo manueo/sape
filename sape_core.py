@@ -1,5 +1,6 @@
 """Local library and portable playlist export. Native DENONDJ2 is intentionally separate."""
 import hashlib, json, os, re, shutil, sqlite3, subprocess, tempfile, unicodedata, math
+import sape_analysis
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -29,6 +30,12 @@ def init(path):
           playlist_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
           track_id INTEGER REFERENCES tracks(id) ON DELETE CASCADE, position INTEGER NOT NULL,
           PRIMARY KEY(playlist_id,track_id));
+        CREATE TABLE IF NOT EXISTS analysis(
+          track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+          version INTEGER NOT NULL, fingerprint TEXT NOT NULL, analyzed TEXT NOT NULL,
+          bpm REAL, bpm_confidence REAL, grid_start REAL, key_index INTEGER, key_confidence REAL,
+          lufs REAL, peak_db REAL, first_sound REAL, cue REAL, duration REAL,
+          overview BLOB, detail BLOB, detail_fps REAL);
         """)
 def sha(path):
     h=hashlib.sha256()
@@ -68,8 +75,16 @@ def compatibility(t):
     if ext in ('.wav','.aif','.aiff') and t['codec'].startswith('pcm_') and t['bits'] in (16,24): return 'ok'
     return 'convert'
 
+TRACK_LIST='''SELECT t.*, a.lufs, a.bpm_confidence, a.key_confidence, a.version AS analysis_version,
+  a.fingerprint AS analysis_fingerprint FROM tracks t LEFT JOIN analysis a ON a.track_id=t.id'''
+
 def decorate(row):
-    t=dict(row); t['compatibility']=compatibility(t); t['missing']=not Path(t['path']).is_file(); return t
+    t=dict(row); t['compatibility']=compatibility(t); t['missing']=not Path(t['path']).is_file()
+    t['camelot']=sape_analysis.camelot(sape_analysis.parse_key(t['musical_key']))
+    # stale: file content changed since the analysis, or the analysis algorithm improved
+    v=t.pop('analysis_version',None); fp=t.pop('analysis_fingerprint',None)
+    t['analysis']='none' if v is None else 'stale' if fp!=t['fingerprint'] or v<sape_analysis.VERSION else 'ok'
+    return t
 
 def import_paths(db,paths):
     report={'added':0,'updated':0,'duplicates':0,'errors':[],'ids':[]}
@@ -119,7 +134,11 @@ def smart_match(t,r):
             actual=t['energy'] if k=='energy_min' else t['bpm']
             if actual is None or (actual<float(val) if k.endswith('min') else actual>float(val)): return False
         for k in ('genre','tags','musical_key'):
-            if r.get(k) and str(r[k]).casefold() not in str(t[k]).casefold(): return False
+            if not r.get(k): continue
+            if k=='musical_key' and sape_analysis.parse_key(r[k]) is not None:
+                # 'Am', 'A minor' and '8A' all mean the same key
+                if sape_analysis.parse_key(t[k])!=sape_analysis.parse_key(r[k]): return False
+            elif str(r[k]).casefold() not in str(t[k]).casefold(): return False
         return True
     except (TypeError,ValueError): return False
 

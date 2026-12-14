@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-import argparse, fcntl, importlib.util, json, mimetypes, os, platform, re, secrets, shutil, sqlite3, subprocess, sys, threading, time, webbrowser
+import argparse, contextlib, fcntl, json, mimetypes, os, re, secrets, shutil, socketserver, sqlite3, subprocess, sys, threading, time, webbrowser
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 import sape_core as c
+import sape_analysis as an
 
 BASE=Path(__file__).resolve().parent
 DEFAULT_DATA=Path.home()/('Library/Application Support/SAPE' if sys.platform=='darwin' else '.local/share/SAPE')
@@ -19,15 +20,19 @@ JOB_LOCK=threading.Lock()
 WRITE_LOCK=threading.Lock()
 STOPPING=False
 
-def job(action):
+def job(action,lock=True):
+    """Run action(db, progress) in the background; progress(done, total) is shown in the UI.
+    lock=False: the action takes WRITE_LOCK itself, only around its writes (long analyses)."""
     jid=secrets.token_hex(8)
     with JOB_LOCK:
         if STOPPING: raise ValueError('SAPE wird beendet.')
         JOBS[jid]={'state':'running','started':time.time()}
+    def progress(done,total):
+        with JOB_LOCK: JOBS[jid]['progress']=[done,total]
     def run():
         try:
-            with WRITE_LOCK:
-                with c.connect(DB) as db: res=action(db)
+            with WRITE_LOCK if lock else contextlib.nullcontext():
+                with c.connect(DB) as db: res=action(db,progress)
             with JOB_LOCK: JOBS[jid].update(state='done',result=res)
         except Exception as e:
             with JOB_LOCK: JOBS[jid].update(state='error',error=str(e))
@@ -55,29 +60,13 @@ def volumes():
             except OSError: pass
     return out
 
-def analyze(db,ids):
-    try: import librosa
-    except Exception as e: raise ValueError('Optionale Audioanalyse nicht installiert. Siehe README (requirements-analysis.txt).') from e
-    import numpy as np
-    # Krumhansl profiles, heuristic key estimation. Tempo can be half/double.
-    major=np.array([6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88])
-    minor=np.array([6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17])
-    names=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B']
-    done=0; errors=[]
-    for tid in ids:
-        t=db.execute('SELECT * FROM tracks WHERE id=?',(tid,)).fetchone()
-        if not t: continue
-        try:
-            y,sr=librosa.load(t['path'],sr=22050,mono=True,duration=180)
-            if len(y)<sr: raise ValueError('Audio zu kurz.')
-            tempo,_=librosa.beat.beat_track(y=y,sr=sr)
-            bpm=float(np.asarray(tempo).reshape(-1)[0])
-            chroma=librosa.feature.chroma_stft(y=y,sr=sr).mean(axis=1)
-            scores=[(float(np.corrcoef(chroma,np.roll(profile,k))[0,1]),names[k]+suffix) for profile,suffix in [(major,' maj'),(minor,' min')] for k in range(12)]
-            key=max(scores)[1] if np.std(chroma)>1e-8 else ''
-            db.execute('UPDATE tracks SET bpm=?,musical_key=? WHERE id=?',(round(bpm,2) if bpm>0 else None,key,tid)); db.commit(); done+=1
-        except Exception as e: errors.append(f"{t['title']}: {e}")
-    return {'analyzed':done,'errors':errors}
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads=True
+    def server_bind(self):
+        # HTTPServer.server_bind() does a reverse DNS lookup (getfqdn), which can stall startup
+        # for ~30 s on networks with broken DNS. A loopback server does not need a host name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name,self.server_port=self.server_address[:2]
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -124,11 +113,14 @@ class Handler(BaseHTTPRequestHandler):
             if path in ('/style.css','/app.js'): return self.file(BASE/'static'/path[1:])
             if path=='/api/state':
                 with c.connect(DB) as db:
-                    ts=[c.decorate(x) for x in db.execute('SELECT * FROM tracks ORDER BY id DESC')]
+                    ts=[c.decorate(x) for x in db.execute(c.TRACK_LIST+' ORDER BY t.id DESC')]
                     ps=[]
                     for p in db.execute('SELECT * FROM playlists ORDER BY name COLLATE NOCASE,id'):
                         d=dict(p); d['track_ids']=[t['id'] for t in c.playlist_tracks(db,p['id'])]; ps.append(d)
-                return self.send_json({'tracks':ts,'playlists':ps,'volumes':volumes(),'ffmpeg':bool(shutil.which('ffmpeg')),'ffprobe':bool(shutil.which('ffprobe')),'native_export':False,'analysis_available':importlib.util.find_spec('librosa') is not None})
+                return self.send_json({'tracks':ts,'playlists':ps,'volumes':volumes(),'ffmpeg':bool(shutil.which('ffmpeg')),'ffprobe':bool(shutil.which('ffprobe')),'native_export':False,'analysis_available':an.available(),'analysis_hint':an.missing_reason(),'bpm_ranges':list(an.BPM_RANGES)})
+            if path.startswith('/api/analysis/'):
+                with c.connect(DB) as db: row=db.execute('SELECT * FROM analysis WHERE track_id=?',(int(path.rsplit('/',1)[1]),)).fetchone()
+                return self.send_json(an.summary(row) if row else {'missing':True})
             if path.startswith('/api/job/'):
                 with JOB_LOCK: res=JOBS.get(path.rsplit('/',1)[1])
                 return self.send_json(res or {'state':'error','error':'Job nicht gefunden.'})
@@ -165,9 +157,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if STOPPING: raise ValueError('SAPE wird beendet.')
             if path=='/api/pick': return self.send_json({'path':pick_folder()})
-            if path=='/api/import': return self.send_json(job(lambda db: c.import_paths(db,d['paths'])))
-            if path=='/api/analyze': return self.send_json(job(lambda db: analyze(db,d['ids'])))
-            if path=='/api/export': return self.send_json(job(lambda db: c.portable_export(db,d['target'],d['ids'],bool(d.get('convert')))))
+            if path=='/api/import': return self.send_json(job(lambda db,progress: c.import_paths(db,d['paths'])))
+            if path=='/api/analyze':
+                if d.get('range','auto') not in an.BPM_RANGES: raise ValueError('Unbekannter BPM-Bereich.')
+                if not an.available(): raise ValueError('Analyse nicht verfügbar: '+an.missing_reason())
+                return self.send_json(job(lambda db,progress: an.analyze_tracks(db,d['ids'],an.BPM_RANGES[d.get('range','auto')],progress,lock=WRITE_LOCK),lock=False))
+            if path=='/api/export': return self.send_json(job(lambda db,progress: c.portable_export(db,d['target'],d['ids'],bool(d.get('convert')))))
             if path=='/api/plan':
                 with c.connect(DB) as db:
                     picks,tracks,missing,warnings=c.export_plan(db,d['ids'],d.get('convert',False))
@@ -229,11 +224,11 @@ def migrate_library(destination,legacy):
 
 def main():
     global DB,DATA
-    p=argparse.ArgumentParser(description='SAPE — Standalone Audio Player Exporter')
+    p=argparse.ArgumentParser(description='SAPE — Standalone Player Engine')
     p.add_argument('--data-dir',type=Path,default=DEFAULT_DATA)
     p.add_argument('--port',type=int,default=8765)
     p.add_argument('--no-browser',action='store_true')
-    p.add_argument('--version',action='version',version='SAPE 0.2.0')
+    p.add_argument('--version',action='version',version='SAPE 0.3.0')
     a=p.parse_args()
     DATA=a.data_dir.expanduser().resolve(); DATA.mkdir(parents=True,exist_ok=True)
     if getattr(sys,'frozen',False) and (sys.stdout is None or sys.stderr is None):
@@ -263,8 +258,8 @@ def main():
         if DATA==DEFAULT_DATA.resolve() and migrate_library(DB,LEGACY_DATA/'crate.sqlite3'):
             print('Vorhandene CRATE-Bibliothek übernommen.',flush=True)
         c.init(DB)
-        try: server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
-        except OSError: server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        try: server=LocalServer(('127.0.0.1',a.port),Handler)
+        except OSError: server=LocalServer(('127.0.0.1',0),Handler)
         url=f'http://127.0.0.1:{server.server_port}/'
         c.atomic_text(runtime,json.dumps({'url':url,'pid':os.getpid()}))
         print('SAPE läuft:',url, '\nDatenbank:',DB,'\nBeenden über die Oberfläche oder Ctrl+C.',flush=True)
