@@ -4,9 +4,9 @@
 
 **Prepare your music for the Denon MCX8000 in standalone mode, without Engine Prime.**
 
-Denon no longer supports the MCX8000 in its current software. SAPE is a local-first replacement: a music library with Engine-Prime-style track analysis (tempo, beatgrid, key, loudness, waveform, cue) and an exporter for USB drives. No account, no cloud.
+Denon no longer supports the MCX8000 in its current software. SAPE is a local-first replacement: a native Mac app (Qt) with a music library, Engine-Prime-style track analysis (tempo, beatgrid, key, loudness, waveform, cue), a preview player and an exporter for USB drives. No account, no cloud, no browser.
 
-> **Status: 0.3.0 / early development.** Library, analysis and the generic export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2 / Engine Library) is **not** written yet: it will be implemented from a real reference stick, not guessed.
+> **Status: 0.4.0 / early development.** Library, analysis and the generic export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2 / Engine Library) is **not** written yet: it will be implemented from a real reference stick, not guessed.
 
 [Deutsch](README.de.md)
 
@@ -29,50 +29,70 @@ Validation: on synthetic tracks with known values, tempo, grid (< 1 ms), downbea
 
 Requires `numpy` (bundled in the app) and **FFmpeg** for decoding: `brew install ffmpeg`. About 1 s per track, several tracks in parallel.
 
-## Install on macOS
+## Start and install (macOS)
 
-**Option A: build locally (one script).** Double-click **INSTALL.command** (or `bash INSTALL.command`). It finds Python 3.10+, builds a self-contained `SAPE.app` with PyInstaller in a temporary environment and installs it to `~/Applications` (the previous app is backed up, the library stays). Offers to install FFmpeg via Homebrew.
+**From the project folder, like TAKT:** double-click **SAPE.app** in the project folder (it can go in the Dock). On the first start, or after the dependencies change, Terminal opens once with **Start.command**: it creates `.venv` (Python 3.10+), installs `requirements.txt` and starts SAPE. After that SAPE.app starts directly without Terminal; output goes to `~/Library/Application Support/SAPE/sape.log`. Start.command can be double-clicked any time, for example when something does not start.
 
-**Option B: GitHub Actions.** The workflow *Build macOS apps* (manual or on `v*` tags) builds arm64 and x86_64 ZIPs. Ad-hoc signed, **not notarized**. FFmpeg is not bundled.
+**Standalone app:** double-click **INSTALL.command**. It finds Python 3.10+, builds a self-contained `SAPE.app` (Python, Qt and numpy included) with PyInstaller in a temporary environment and installs it to `~/Applications`. The previous app is backed up, the library stays. Offers to install FFmpeg via Homebrew.
 
-**Option C: from source (macOS/Linux):**
+**GitHub Actions:** the *Build macOS apps* workflow (manual or on `v*` tags) builds ZIPs for arm64 and x86_64. Ad-hoc signed, **not notarized**. FFmpeg is not included.
+
+**Linux / manual:**
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python app.py        # or double-click START.command (uses .venv if present)
+.venv/bin/python app.py
 ```
 
-Without numpy the library works; only analysis is unavailable.
+Both launchers use the same library. A second start brings the running window to the front.
 
 ## Features
 
 - Local SQLite library; originals stay where they are. SHA-256 detects identical files, missing files are listed.
-- Analysis on demand or automatically after import; table with BPM, Camelot key, LUFS; overview waveform with grid, cue and click-to-seek.
-- Nested and smart playlists (BPM, energy, genre, tags, key; `8A` and `Am` are equivalent), drag & drop, search, preview.
-- Incremental portable export (`SAPE_EXPORT/` with Music/, Playlists/*.m3u8, manifest), optional conversion to MP3 320 kbit/s 44.1 kHz. FLAC is not supported by the MCX8000 and is marked CONVERT.
-- Never deletes foreign files on the target.
+- Analysis runs automatically after import or from the *Analyse* menu; it can be cancelled and the app stays usable meanwhile.
+- Track table with BPM, Camelot key (coloured like the Camelot wheel), LUFS, energy, genre, tags and MCX compatibility. Sort, reorder columns, search across all fields (including `8A`).
+- Deck-style player: scrolling detail waveform with beatgrid and bar numbers (mouse wheel zooms 2–32 s, drag to scrub), overview waveform with phrase lines (click to jump), CUE button. A track loads at its cue point.
+- Nested and smart playlists (BPM, energy, genre, tags, key; `8A` and `Am` are equivalent). Drag tracks onto playlists, reorder by drag and drop or ⌥↑/⌥↓, drop files from Finder onto the window.
+- Incremental portable export (`SAPE_EXPORT/` with Music/, Playlists/*.m3u8, manifest), optional conversion to MP3 320 kbit/s 44.1 kHz. The MCX8000 does not play FLAC, so it is marked CONVERT. USB drives show up in the sidebar automatically.
+- Never deletes unrelated files on the target. Eject USB/DMG through macOS after exporting.
 
-| Target | Status |
+### Keyboard
+
+| Key | Action |
 | --- | --- |
-| Generic audio + M3U8 | Implemented |
-| Denon MCX8000 (native library incl. analysis data) | Pending reference stick, see below |
+| Space | Play / pause |
+| Return / double-click | Load and play track |
+| ← / → | 8 beats back / forward |
+| 0–5 | Energy for the selection |
+| ⌥↑ / ⌥↓ | Move up / down in the playlist |
+| Delete | Remove from the playlist |
+| ⌘I | Edit track (changes stay in the library, never in the file) |
+| ⌘F | Search |
+| ⌘O / ⇧⌘O | Import folder / files |
+| ⇧⌘A | Analyse selection |
+| ⌘N / ⇧⌘N | New playlist / smart playlist |
+| ⌘E | Export / sync USB |
 
 ## Architecture
 
-- `app.py`: local HTTP server (loopback only, host and write-token checks); UI in the browser
-- `sape_core.py`: database, import, compatibility, portable export
+- `app.py`: entry point (arguments, library, one instance per library)
+- `sape_gui.py`: main window, dialogs, player, background jobs (Qt / PySide6)
+- `sape_widgets.py`: track table, sidebar, waveform views
+- `sape_theme.py`: colours and stylesheet
+- `sape_core.py`: database, import, playlists, compatibility, portable export
 - `sape_analysis.py`: analysis engine (numpy + FFmpeg)
-- `mcx8000.py`: native exporter boundary, intentionally blocked
+- `mcx8000.py`: native export interface, intentionally blocked
 - `inspect_denon.py`: read-only collector for an Engine Prime reference stick
-- `static/`: UI without external assets
-- `tests/`: unit tests, synthetic test tracks (`synth.py`), HTTP smoke test
+- `SAPE.app`, `Start.command`: launchers for the project folder
+- `scripts/make_icon.py`: draws `packaging/SAPE.png` and `SAPE.icns`
+- `tests/`: unit tests, synthetic test tracks (`synth.py`), UI test (offscreen)
 
-Data: `~/Library/Application Support/SAPE/sape.sqlite3` (macOS), `~/.local/share/SAPE/` (Linux). Test instance: `python3 app.py --data-dir /tmp/sape-test --port 8766`.
+Data: `~/Library/Application Support/SAPE/` (macOS), `~/.local/share/SAPE/` (Linux). Test instance with its own library: `.venv/bin/python app.py --data-dir /tmp/sape-test`.
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python tests/http_smoke.py     # needs FFmpeg
-bash scripts/build-macos.sh              # macOS, creates dist/SAPE.app
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python app.py --data-dir /tmp/sape-test --smoke --screenshot /tmp/sape.png
+bash scripts/build-macos.sh              # macOS, builds dist/SAPE.app
 ```
 
 ## Native MCX8000 export: reference stick
@@ -87,4 +107,4 @@ Read-only; audio is excluded, but metadata and paths may be included. Review bef
 
 ## License
 
-No license has been chosen yet. Until one is added, the code is "all rights reserved" even though the repository is public. MIT would be a simple permissive option. No affiliation with Denon DJ / inMusic.
+Private project, no license chosen yet ("all rights reserved"). No affiliation with Denon DJ / inMusic.

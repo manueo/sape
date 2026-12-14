@@ -1,1 +1,3 @@
 numpy>=1.24
+# QtWidgets + QtMultimedia; the PySide6 meta package would add WebEngine (250 MB)
+PySide6-Addons>=6.6

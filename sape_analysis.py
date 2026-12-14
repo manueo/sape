@@ -426,7 +426,7 @@ def store(db, track, r):
                (round(r['bpm'], 2) if r['bpm'] else track['bpm'],
                 key_name(r['key']) if r['key'] is not None else track['musical_key'], r['duration'], track['id']))
 
-def analyze_tracks(db, ids, bpm_range=None, progress=None, workers=None, lock=None):
+def analyze_tracks(db, ids, bpm_range=None, progress=None, workers=None, lock=None, stop=None):
     """Decoding and analysis run in parallel threads; only storing a result takes `lock`."""
     if not available(): raise ValueError('Analyse nicht verfügbar: ' + missing_reason())
     tracks = [dict(t) for t in (db.execute('SELECT * FROM tracks WHERE id=?', (int(i),)).fetchone() for i in ids) if t]
@@ -440,6 +440,10 @@ def analyze_tracks(db, ids, bpm_range=None, progress=None, workers=None, lock=No
     with ThreadPoolExecutor(workers) as pool:
         futures = {pool.submit(work, t): t for t in tracks}
         for f in as_completed(futures):
+            if stop is not None and stop.is_set():
+                for g in futures: g.cancel()
+                errors.append('Abgebrochen.')
+                break
             t = futures[f]
             try:
                 r = f.result()
@@ -450,6 +454,13 @@ def analyze_tracks(db, ids, bpm_range=None, progress=None, workers=None, lock=No
                 errors.append(f"{t['title']}: {e}")
             if progress: progress(done + len(errors), len(tracks))
     return {'analyzed': done, 'errors': errors}
+
+def waveform(row):
+    """Analysis for drawing: overview and detail as bytes (3 per column/frame: low, mid, high)."""
+    return {'bpm': row['bpm'], 'grid_start': row['grid_start'], 'cue': row['cue'], 'duration': row['duration'],
+            'lufs': row['lufs'], 'key': key_name(row['key_index']), 'camelot': camelot(row['key_index']),
+            'overview': row['overview'] or b'', 'detail': zlib.decompress(row['detail']) if row['detail'] else b'',
+            'detail_fps': row['detail_fps'] or 0.0}
 
 def summary(row):
     """JSON-safe analysis for the UI (overview waveform as base64, 3 bytes per column: low/mid/high)."""

@@ -12,14 +12,14 @@ echo "Python: $PYTHON"
 "$WORK/venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements-build.txt"
 OUT="${SAPE_DIST_DIR:-$ROOT/dist}"
 mkdir -p "$OUT"
-# Build to a private directory first. The app includes the interpreter and web assets.
+# Build to a private directory first. The app includes the interpreter, Qt and the icon.
 "$WORK/venv/bin/python" -m PyInstaller --noconfirm --clean --onedir --windowed \
   --name SAPE --osx-bundle-identifier com.manueo.sape \
-  --icon "$ROOT/packaging/SAPE.icns" --add-data "$ROOT/static:static" \
+  --icon "$ROOT/packaging/SAPE.icns" --add-data "$ROOT/packaging/SAPE.png:packaging" \
   --distpath "$WORK/dist" --workpath "$WORK/build" --specpath "$WORK" "$ROOT/app.py"
 APP="$WORK/dist/SAPE.app"
 test -x "$APP/Contents/MacOS/SAPE"
-test "$("$APP/Contents/MacOS/SAPE" --version)" = 'SAPE 0.3.0'
+test "$("$APP/Contents/MacOS/SAPE" --version)" = 'SAPE 0.4.0'
 /usr/bin/codesign --verify --deep --strict "$APP"
 DEST="$OUT/SAPE.app"
 if [[ -e "$DEST" ]]; then

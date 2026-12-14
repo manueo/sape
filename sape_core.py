@@ -1,5 +1,5 @@
 """Local library and portable playlist export. Native DENONDJ2 is intentionally separate."""
-import hashlib, json, os, re, shutil, sqlite3, subprocess, tempfile, unicodedata, math
+import hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, math
 import sape_analysis
 from pathlib import Path
 from datetime import datetime, timezone
@@ -86,39 +86,107 @@ def decorate(row):
     t['analysis']='none' if v is None else 'stale' if fp!=t['fingerprint'] or v<sape_analysis.VERSION else 'ok'
     return t
 
-def import_paths(db,paths):
+def audio_files(paths):
+    """Audio files below the given files/folders, in a stable order."""
+    out,missing=[],[]
+    for root in map(lambda x:Path(x).expanduser(),paths):
+        if not root.exists(): missing.append(root); continue
+        found=sorted(p for p in root.rglob('*') if p.is_file()) if root.is_dir() else [root]
+        out.extend(p for p in found if p.suffix.lower() in EXTS and not p.name.startswith('._'))
+    return out,missing
+
+def import_paths(db,paths,progress=None,stop=None):
     report={'added':0,'updated':0,'duplicates':0,'errors':[],'ids':[]}
     seen=set()
-    for root in map(lambda x:Path(x).expanduser(),paths):
-        if not root.exists(): report['errors'].append(f'Nicht gefunden: {root}'); continue
-        candidates=(p for p in root.rglob('*') if p.is_file()) if root.is_dir() else [root]
-        for p in candidates:
-            if p.suffix.lower() not in EXTS: continue
-            try:
-                p=p.resolve()
-                if p in seen: continue
-                seen.add(p); st=p.stat()
-                old=db.execute('SELECT * FROM tracks WHERE path=?',(str(p),)).fetchone()
-                if old and old['mtime_ns']==st.st_mtime_ns and old['bytes']==st.st_size:
-                    report['duplicates']+=1; report['ids'].append(old['id']); continue
-                fp=sha(p)
-                duplicate=db.execute('SELECT id,path FROM tracks WHERE fingerprint=? AND path<>?',(fp,str(p))).fetchall()
-                if not old and any(Path(x['path']).is_file() for x in duplicate):
-                    report['duplicates']+=1; report['ids'].append(next(x['id'] for x in duplicate if Path(x['path']).is_file())); continue
-                if not old and duplicate:
-                    tid=duplicate[0]['id']; db.execute('UPDATE tracks SET path=?,mtime_ns=?,bytes=? WHERE id=?',(str(p),st.st_mtime_ns,st.st_size,tid)); report['updated']+=1; report['ids'].append(tid); continue
-                meta=probe(p)
-                if old:
-                    db.execute('UPDATE tracks SET fingerprint=?,bytes=?,mtime_ns=?,codec=?,rate=?,channels=?,bits=?,duration=? WHERE id=?',
-                               (fp,st.st_size,st.st_mtime_ns,meta['codec'],meta['rate'],meta['channels'],meta['bits'],meta['duration'],old['id']))
-                    report['updated']+=1; report['ids'].append(old['id'])
-                else:
-                    vals={**meta,'path':str(p),'fingerprint':fp,'bytes':st.st_size,'mtime_ns':st.st_mtime_ns,'added':now()}
-                    cur=db.execute('INSERT INTO tracks ('+','.join(vals)+') VALUES ('+','.join('?' for _ in vals)+')',tuple(vals.values()))
-                    report['added']+=1; report['ids'].append(cur.lastrowid)
-                db.commit()
-            except Exception as e: report['errors'].append(f'{p}: {e}')
+    candidates,missing=audio_files(paths)
+    report['errors'].extend(f'Nicht gefunden: {m}' for m in missing)
+    for n,p in enumerate(candidates,1):
+        if stop is not None and stop.is_set(): report['errors'].append('Abgebrochen.'); break
+        if progress: progress(n,len(candidates))
+        try:
+            p=p.resolve()
+            if p in seen: continue
+            seen.add(p); st=p.stat()
+            old=db.execute('SELECT * FROM tracks WHERE path=?',(str(p),)).fetchone()
+            if old and old['mtime_ns']==st.st_mtime_ns and old['bytes']==st.st_size:
+                report['duplicates']+=1; report['ids'].append(old['id']); continue
+            fp=sha(p)
+            duplicate=db.execute('SELECT id,path FROM tracks WHERE fingerprint=? AND path<>?',(fp,str(p))).fetchall()
+            if not old and any(Path(x['path']).is_file() for x in duplicate):
+                report['duplicates']+=1; report['ids'].append(next(x['id'] for x in duplicate if Path(x['path']).is_file())); continue
+            if not old and duplicate:
+                tid=duplicate[0]['id']; db.execute('UPDATE tracks SET path=?,mtime_ns=?,bytes=? WHERE id=?',(str(p),st.st_mtime_ns,st.st_size,tid)); db.commit(); report['updated']+=1; report['ids'].append(tid); continue
+            meta=probe(p)
+            if old:
+                db.execute('UPDATE tracks SET fingerprint=?,bytes=?,mtime_ns=?,codec=?,rate=?,channels=?,bits=?,duration=? WHERE id=?',
+                           (fp,st.st_size,st.st_mtime_ns,meta['codec'],meta['rate'],meta['channels'],meta['bits'],meta['duration'],old['id']))
+                report['updated']+=1; report['ids'].append(old['id'])
+            else:
+                vals={**meta,'path':str(p),'fingerprint':fp,'bytes':st.st_size,'mtime_ns':st.st_mtime_ns,'added':now()}
+                cur=db.execute('INSERT INTO tracks ('+','.join(vals)+') VALUES ('+','.join('?' for _ in vals)+')',tuple(vals.values()))
+                report['added']+=1; report['ids'].append(cur.lastrowid)
+            db.commit()
+        except Exception as e: report['errors'].append(f'{p}: {e}')
     return report
+
+# ---------- playlist and track edits (UI-independent) ----------
+
+def create_playlist(db,name,parent_id=None,smart=None):
+    name=str(name).strip()
+    if not name: raise ValueError('Name fehlt.')
+    if parent_id and not db.execute("SELECT id FROM playlists WHERE id=? AND smart=''",(parent_id,)).fetchone():
+        raise ValueError('Übergeordnete Playlist nicht gefunden.')
+    cur=db.execute('INSERT INTO playlists(name,parent_id,smart) VALUES(?,?,?)',(name,parent_id or None,json.dumps(smart) if smart else ''))
+    db.commit(); return cur.lastrowid
+
+def rename_playlist(db,pid,name):
+    name=str(name).strip()
+    if not name: raise ValueError('Name fehlt.')
+    db.execute('UPDATE playlists SET name=? WHERE id=?',(name,pid)); db.commit()
+
+def set_smart_rules(db,pid,rules):
+    if not db.execute("SELECT id FROM playlists WHERE id=? AND smart<>''",(pid,)).fetchone(): raise ValueError('Keine Smart-Playlist.')
+    db.execute('UPDATE playlists SET smart=? WHERE id=?',(json.dumps(rules),pid)); db.commit()
+
+def delete_playlist(db,pid):
+    db.execute('DELETE FROM playlists WHERE id=?',(pid,)); db.commit()
+
+def remove_entries(db,pid,ids):
+    db.executemany('DELETE FROM entries WHERE playlist_id=? AND track_id=?',[(pid,int(x)) for x in ids]); db.commit()
+
+def reorder(db,pid,ids):
+    existing={x[0] for x in db.execute('SELECT track_id FROM entries WHERE playlist_id=?',(pid,))}
+    ids=list(map(int,ids))
+    if len(ids)!=len(existing) or set(ids)!=existing: raise ValueError('Playlist wurde verändert. Neu laden.')
+    db.executemany('UPDATE entries SET position=? WHERE playlist_id=? AND track_id=?',[(i,pid,tid) for i,tid in enumerate(ids)]); db.commit()
+
+EDITABLE=('title','artist','album','genre','bpm','musical_key','energy','tags','notes')
+
+def edit_track(db,tid,fields):
+    fields={k:v for k,v in fields.items() if k in EDITABLE}
+    if 'bpm' in fields:
+        fields['bpm']=None if fields['bpm'] in ('',None) else float(str(fields['bpm']).replace(',','.'))
+        if fields['bpm'] is not None and not 0<fields['bpm']<=400: raise ValueError('BPM außerhalb 0–400.')
+    if 'energy' in fields:
+        fields['energy']=int(fields['energy'])
+        if not 0<=fields['energy']<=5: raise ValueError('Energy: 0–5.')
+    for k in ('title',):
+        if k in fields and not str(fields[k]).strip(): raise ValueError('Titel fehlt.')
+    if fields: db.execute('UPDATE tracks SET '+','.join(k+'=?' for k in fields)+' WHERE id=?',(*fields.values(),tid)); db.commit()
+
+def volumes():
+    """Mounted external volumes (macOS /Volumes, Linux media mounts) with free space."""
+    user=os.environ.get('USER','')
+    bases=[Path('/Volumes')] if sys.platform=='darwin' else [Path('/media')/user,Path('/run/media')/user,Path('/mnt')]
+    out=[]
+    for base in bases:
+        if not base.is_dir(): continue
+        for p in sorted(base.iterdir()):
+            try:
+                if p.is_symlink() or not p.is_dir() or (sys.platform=='darwin' and os.path.ismount(p) and p.resolve()==Path('/')): continue
+                usage=shutil.disk_usage(p); out.append({'path':str(p),'name':p.name,'free':usage.free,'total':usage.total})
+            except OSError: pass
+    return out
 
 def add_entries(db,pid,ids):
     if not db.execute('SELECT id FROM playlists WHERE id=? AND smart=\'\'',(pid,)).fetchone(): raise ValueError('Keine bearbeitbare Playlist.')

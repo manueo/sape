@@ -1,0 +1,17 @@
+#!/bin/bash
+# SAPE-Starter: öffnet SAPE direkt aus dem Quellordner, ohne Terminalfenster.
+# Fehlt die Umgebung oder haben sich die Abhängigkeiten geändert,
+# läuft die Einrichtung sichtbar im Terminal über Start.command.
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$ROOT" || exit 1
+LOGDIR="$HOME/Library/Application Support/SAPE"
+mkdir -p "$LOGDIR"
+LOG="$LOGDIR/sape.log"
+
+if [[ ! -x .venv/bin/python ]] \
+  || ! cmp -s requirements.txt .venv/.sape-requirements \
+  || ! .venv/bin/python -c 'import numpy, PySide6.QtMultimedia' >/dev/null 2>&1; then
+  exec /usr/bin/open -a Terminal "$ROOT/Start.command"
+fi
+
+exec .venv/bin/python app.py "$@" >>"$LOG" 2>&1

@@ -1,273 +1,67 @@
 #!/usr/bin/env python3
-import argparse, contextlib, fcntl, json, mimetypes, os, re, secrets, shutil, socketserver, sqlite3, subprocess, sys, threading, time, webbrowser
+"""SAPE — Standalone Player Engine. Entry point of the desktop app (Qt)."""
+import argparse, fcntl, hashlib, os, sqlite3, sys
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
 import sape_core as c
-import sape_analysis as an
 
-BASE=Path(__file__).resolve().parent
-DEFAULT_DATA=Path.home()/('Library/Application Support/SAPE' if sys.platform=='darwin' else '.local/share/SAPE')
-LEGACY_DATA=Path.home()/('Library/Application Support/CRATE' if sys.platform=='darwin' else '.local/share/CRATE')
-DATA=DEFAULT_DATA
-if sys.platform=='darwin':
+VERSION = '0.4.0'
+DEFAULT_DATA = Path.home() / ('Library/Application Support/SAPE' if sys.platform == 'darwin' else '.local/share/SAPE')
+LEGACY_DATA = Path.home() / ('Library/Application Support/CRATE' if sys.platform == 'darwin' else '.local/share/CRATE')
+if sys.platform == 'darwin':
     # Finder has a minimal PATH; find common installations without relying on a login shell.
-    os.environ['PATH']=os.pathsep.join(['/opt/homebrew/bin','/usr/local/bin','/opt/local/bin',os.environ.get('PATH',''),'/usr/bin','/bin'])
-TOKEN=secrets.token_urlsafe(24)
-DB=None
-JOBS={}
-JOB_LOCK=threading.Lock()
-WRITE_LOCK=threading.Lock()
-STOPPING=False
+    os.environ['PATH'] = os.pathsep.join(['/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin', os.environ.get('PATH', ''), '/usr/bin', '/bin'])
 
-def job(action,lock=True):
-    """Run action(db, progress) in the background; progress(done, total) is shown in the UI.
-    lock=False: the action takes WRITE_LOCK itself, only around its writes (long analyses)."""
-    jid=secrets.token_hex(8)
-    with JOB_LOCK:
-        if STOPPING: raise ValueError('SAPE wird beendet.')
-        JOBS[jid]={'state':'running','started':time.time()}
-    def progress(done,total):
-        with JOB_LOCK: JOBS[jid]['progress']=[done,total]
-    def run():
-        try:
-            with WRITE_LOCK if lock else contextlib.nullcontext():
-                with c.connect(DB) as db: res=action(db,progress)
-            with JOB_LOCK: JOBS[jid].update(state='done',result=res)
-        except Exception as e:
-            with JOB_LOCK: JOBS[jid].update(state='error',error=str(e))
-    threading.Thread(target=run,daemon=True).start()
-    return {'job':jid}
 
-def pick_folder():
-    if sys.platform=='darwin':
-        r=subprocess.run(['osascript','-e','POSIX path of (choose folder with prompt "Ordner für SAPE auswählen")'],capture_output=True,text=True)
-    elif shutil.which('zenity'):
-        r=subprocess.run(['zenity','--file-selection','--directory','--title=Ordner für SAPE auswählen'],capture_output=True,text=True)
-    else: raise ValueError('Bitte den Ordnerpfad manuell eingeben.')
-    return r.stdout.strip() if r.returncode==0 else ''
-
-def volumes():
-    root=Path('/Volumes') if sys.platform=='darwin' else Path('/media')/os.environ.get('USER','')
-    bases=[root] if sys.platform=='darwin' else [root,Path('/run/media')/os.environ.get('USER',''),Path('/mnt')]
-    out=[]
-    for base in bases:
-        if not base.is_dir(): continue
-        for p in sorted(base.iterdir()):
-            try:
-                if p.is_symlink() or not p.is_dir(): continue
-                usage=shutil.disk_usage(p); out.append({'path':str(p),'name':p.name,'free':usage.free,'total':usage.total})
-            except OSError: pass
-    return out
-
-class LocalServer(ThreadingHTTPServer):
-    daemon_threads=True
-    def server_bind(self):
-        # HTTPServer.server_bind() does a reverse DNS lookup (getfqdn), which can stall startup
-        # for ~30 s on networks with broken DNS. A loopback server does not need a host name.
-        socketserver.TCPServer.server_bind(self)
-        self.server_name,self.server_port=self.server_address[:2]
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self,*args): pass
-    def allowed(self):
-        return self.headers.get('Host') in (f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
-    def send_json(self,obj,status=200):
-        b=json.dumps(obj,ensure_ascii=False,allow_nan=False).encode()
-        self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b)
-    def file(self,p,range_ok=False):
-        p=Path(p)
-        if not p.is_file(): self.send_error(404); return
-        size=p.stat().st_size; start=0; end=size-1; status=200
-        r=self.headers.get('Range') if range_ok else None
-        if r:
-            m=re.fullmatch(r'bytes=(\d*)-(\d*)',r)
-            if not m or size==0: self.send_error(416); return
-            a,b=m.groups()
-            if a: start=int(a); end=min(int(b),end) if b else end
-            elif b: start=max(0,size-int(b))
-            else: self.send_error(416); return
-            if start>end: self.send_error(416); return
-            status=206
-        self.send_response(status); self.send_header('Content-Type',mimetypes.guess_type(p.name)[0] or 'application/octet-stream')
-        self.send_header('Content-Length',str(end-start+1)); self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('Cache-Control','no-store')
-        if range_ok: self.send_header('Accept-Ranges','bytes')
-        if status==206: self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
-        self.end_headers()
-        with p.open('rb') as f:
-            f.seek(start); left=end-start+1
-            while left>0:
-                data=f.read(min(left,65536))
-                if not data: break
-                try: self.wfile.write(data)
-                except (BrokenPipeError,ConnectionResetError): break
-                left-=len(data)
-    def do_GET(self):
-        if not self.allowed(): self.send_error(403); return
-        path=urlsplit(self.path).path
-        try:
-            if path=='/':
-                b=(BASE/'static/index.html').read_text().replace('__TOKEN__',TOKEN).encode()
-                self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b); return
-            if path in ('/style.css','/app.js'): return self.file(BASE/'static'/path[1:])
-            if path=='/api/state':
-                with c.connect(DB) as db:
-                    ts=[c.decorate(x) for x in db.execute(c.TRACK_LIST+' ORDER BY t.id DESC')]
-                    ps=[]
-                    for p in db.execute('SELECT * FROM playlists ORDER BY name COLLATE NOCASE,id'):
-                        d=dict(p); d['track_ids']=[t['id'] for t in c.playlist_tracks(db,p['id'])]; ps.append(d)
-                return self.send_json({'tracks':ts,'playlists':ps,'volumes':volumes(),'ffmpeg':bool(shutil.which('ffmpeg')),'ffprobe':bool(shutil.which('ffprobe')),'native_export':False,'analysis_available':an.available(),'analysis_hint':an.missing_reason(),'bpm_ranges':list(an.BPM_RANGES)})
-            if path.startswith('/api/analysis/'):
-                with c.connect(DB) as db: row=db.execute('SELECT * FROM analysis WHERE track_id=?',(int(path.rsplit('/',1)[1]),)).fetchone()
-                return self.send_json(an.summary(row) if row else {'missing':True})
-            if path.startswith('/api/job/'):
-                with JOB_LOCK: res=JOBS.get(path.rsplit('/',1)[1])
-                return self.send_json(res or {'state':'error','error':'Job nicht gefunden.'})
-            if path.startswith('/audio/'):
-                tid=int(path.rsplit('/',1)[1])
-                with c.connect(DB) as db: t=db.execute('SELECT * FROM tracks WHERE id=?',(tid,)).fetchone()
-                if not t: self.send_error(404); return
-                p=Path(t['path'])
-                if p.suffix.lower() not in ('.mp3','.wav','.m4a','.aac','.ogg','.flac','.opus') and shutil.which('ffmpeg'):
-                    cache=DATA/'preview'; cache.mkdir(exist_ok=True); dst=cache/(t['fingerprint']+'.mp3')
-                    if not dst.exists():
-                        tmp=cache/(secrets.token_hex(8)+'.mp3')
-                        try:
-                            subprocess.run(['ffmpeg','-v','error','-y','-i',str(p),'-map','0:a:0','-c:a','libmp3lame','-q:a','4',str(tmp)],check=True,timeout=180,capture_output=True)
-                            os.replace(tmp,dst)
-                        finally: tmp.unlink(missing_ok=True)
-                    p=dst
-                return self.file(p,True)
-            self.send_error(404)
-        except Exception as e: self.send_json({'error':str(e)},400)
-    def do_POST(self):
-        global STOPPING
-        if not self.allowed() or self.headers.get('X-SAPE-Token')!=TOKEN or self.headers.get('Content-Type','').split(';')[0]!='application/json': self.send_error(403); return
-        try:
-            n=int(self.headers.get('Content-Length','0'))
-            if n>5*1024*1024: raise ValueError('Anfrage zu groß.')
-            d=json.loads(self.rfile.read(n) or b'{}'); path=urlsplit(self.path).path
-            if path=='/api/quit':
-                with JOB_LOCK:
-                    if any(j['state']=='running' for j in JOBS.values()): raise ValueError('Ein Auftrag läuft noch. Bitte warten.')
-                    STOPPING=True
-                self.send_json({'stopped':True})
-                threading.Thread(target=self.server.shutdown,daemon=True).start()
-                return
-            if STOPPING: raise ValueError('SAPE wird beendet.')
-            if path=='/api/pick': return self.send_json({'path':pick_folder()})
-            if path=='/api/import': return self.send_json(job(lambda db,progress: c.import_paths(db,d['paths'])))
-            if path=='/api/analyze':
-                if d.get('range','auto') not in an.BPM_RANGES: raise ValueError('Unbekannter BPM-Bereich.')
-                if not an.available(): raise ValueError('Analyse nicht verfügbar: '+an.missing_reason())
-                return self.send_json(job(lambda db,progress: an.analyze_tracks(db,d['ids'],an.BPM_RANGES[d.get('range','auto')],progress,lock=WRITE_LOCK),lock=False))
-            if path=='/api/export': return self.send_json(job(lambda db,progress: c.portable_export(db,d['target'],d['ids'],bool(d.get('convert')))))
-            if path=='/api/plan':
-                with c.connect(DB) as db:
-                    picks,tracks,missing,warnings=c.export_plan(db,d['ids'],d.get('convert',False))
-                return self.send_json({'tracks':len(tracks),'bytes':sum(t['bytes'] for t in tracks.values()),'missing':missing,'warnings':warnings,'playlists':len(picks)})
-            with WRITE_LOCK,c.connect(DB) as db:
-                if path=='/api/playlist':
-                    name=str(d['name']).strip()
-                    if not name: raise ValueError('Name fehlt.')
-                    parent=d.get('parent_id') or None
-                    smart=json.dumps(d['smart']) if d.get('smart') else ''
-                    cur=db.execute('INSERT INTO playlists(name,parent_id,smart) VALUES(?,?,?)',(name,parent,smart)); result={'id':cur.lastrowid}
-                elif path=='/api/rename':
-                    name=str(d['name']).strip()
-                    if not name: raise ValueError('Name fehlt.')
-                    db.execute('UPDATE playlists SET name=? WHERE id=?',(name,d['id'])); result={}
-                elif path=='/api/delete-playlist':
-                    db.execute('DELETE FROM playlists WHERE id=?',(d['id'],)); result={}
-                elif path=='/api/add':
-                    c.add_entries(db,d['id'],d['ids']); result={}
-                elif path=='/api/remove':
-                    db.executemany('DELETE FROM entries WHERE playlist_id=? AND track_id=?',[(d['id'],x) for x in d['ids']]); result={}
-                elif path=='/api/order':
-                    existing={x[0] for x in db.execute('SELECT track_id FROM entries WHERE playlist_id=?',(d['id'],))}
-                    ids=list(map(int,d['ids']))
-                    if len(ids)!=len(existing) or set(ids)!=existing: raise ValueError('Playlist wurde verändert. Neu laden.')
-                    db.executemany('UPDATE entries SET position=? WHERE playlist_id=? AND track_id=?',[(i,d['id'],tid) for i,tid in enumerate(ids)]); result={}
-                elif path=='/api/edit':
-                    fields={k:v for k,v in d['fields'].items() if k in ['title','artist','album','genre','bpm','musical_key','energy','tags','notes']}
-                    if 'bpm' in fields:
-                        fields['bpm']=None if fields['bpm'] in ('',None) else float(fields['bpm'])
-                        if fields['bpm'] is not None and not 0<fields['bpm']<=400: raise ValueError('BPM außerhalb 0–400.')
-                    if 'energy' in fields:
-                        fields['energy']=int(fields['energy'])
-                        if not 0<=fields['energy']<=5: raise ValueError('Energy: 0–5.')
-                    if fields: db.execute('UPDATE tracks SET '+','.join(k+'=?' for k in fields)+' WHERE id=?',(*fields.values(),d['id']))
-                    result={}
-                else: raise ValueError('Unbekannte Aktion.')
-            return self.send_json(result)
-        except Exception as e: self.send_json({'error':str(e)},400)
-
-def launch_browser(url):
-    if sys.platform=='darwin':
-        subprocess.Popen(['/usr/bin/open',url],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    else: webbrowser.open(url)
-
-def migrate_library(destination,legacy):
+def migrate_library(destination, legacy):
     """Copy the previous version safely using SQLite backup; leave the original intact."""
     if destination.exists() or not legacy.is_file(): return False
-    temp=destination.with_suffix('.migrating')
+    temp = destination.with_suffix('.migrating')
     # A prior interrupted migration is local temporary data only.
     temp.unlink(missing_ok=True)
     try:
-        with sqlite3.connect(legacy.as_uri()+'?mode=ro',uri=True) as old, sqlite3.connect(temp) as new:
+        with sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True) as old, sqlite3.connect(temp) as new:
             old.backup(new)
-            if new.execute('PRAGMA integrity_check').fetchone()[0]!='ok': raise ValueError('Alte Bibliothek fehlerhaft.')
-        os.replace(temp,destination)
+            if new.execute('PRAGMA integrity_check').fetchone()[0] != 'ok': raise ValueError('Alte Bibliothek fehlerhaft.')
+        os.replace(temp, destination)
         return True
     finally: temp.unlink(missing_ok=True)
 
+
+def server_name(data):
+    """One local socket per library, so a second start brings the running window to the front."""
+    return 'sape-' + hashlib.sha1(str(data).encode()).hexdigest()[:12]
+
+
 def main():
-    global DB,DATA
-    p=argparse.ArgumentParser(description='SAPE — Standalone Player Engine')
-    p.add_argument('--data-dir',type=Path,default=DEFAULT_DATA)
-    p.add_argument('--port',type=int,default=8765)
-    p.add_argument('--no-browser',action='store_true')
-    p.add_argument('--version',action='version',version='SAPE 0.3.0')
-    a=p.parse_args()
-    DATA=a.data_dir.expanduser().resolve(); DATA.mkdir(parents=True,exist_ok=True)
-    if getattr(sys,'frozen',False) and (sys.stdout is None or sys.stderr is None):
-        log=open(DATA/'sape.log','a',encoding='utf-8',buffering=1)
-        sys.stdout=sys.stderr=log
-    # One server per data directory. Reopening the app opens the running instance.
-    lock=(DATA/'instance.lock').open('a+')
-    runtime=DATA/'runtime.json'
+    p = argparse.ArgumentParser(description='SAPE — Standalone Player Engine')
+    p.add_argument('--data-dir', type=Path, default=DEFAULT_DATA, help='Ordner der Bibliothek (Standard: %(default)s)')
+    p.add_argument('--smoke', action='store_true', help='Fenster öffnen, kurz prüfen und wieder beenden')
+    p.add_argument('--screenshot', type=Path, help='mit --smoke: Bildschirmfoto des Fensters speichern')
+    p.add_argument('--version', action='version', version='SAPE ' + VERSION)
+    a = p.parse_args([x for x in sys.argv[1:] if not x.startswith('-psn_')])   # Finder may add a process serial number
+    data = a.data_dir.expanduser().resolve(); data.mkdir(parents=True, exist_ok=True)
+    if getattr(sys, 'frozen', False) and (sys.stdout is None or sys.stderr is None):
+        log = open(data / 'sape.log', 'a', encoding='utf-8', buffering=1)
+        sys.stdout = sys.stderr = log
+    import sape_gui   # Qt loads only after the arguments are valid
+    name = server_name(data)
+    lock = (data / 'instance.lock').open('a+')
     try:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        for _ in range(30):
-            try:
-                info=json.loads(runtime.read_text())
-                url=info['url']
-                if re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/',url):
-                    if not a.no_browser: launch_browser(url)
-                    print('SAPE läuft bereits:',url,flush=True)
-                    return
-            except (OSError,ValueError,KeyError): pass
-            time.sleep(.1)
-        print('SAPE läuft bereits, Start noch nicht abgeschlossen.',flush=True)
-        return
+        print('SAPE läuft bereits mit dieser Bibliothek – Fenster wird nach vorne geholt.', flush=True)
+        sape_gui.activate_running(name)
+        return 0
     try:
-        runtime.unlink(missing_ok=True)
-        DB=DATA/'sape.sqlite3'
-        if DATA==DEFAULT_DATA.resolve() and migrate_library(DB,LEGACY_DATA/'crate.sqlite3'):
-            print('Vorhandene CRATE-Bibliothek übernommen.',flush=True)
-        c.init(DB)
-        try: server=LocalServer(('127.0.0.1',a.port),Handler)
-        except OSError: server=LocalServer(('127.0.0.1',0),Handler)
-        url=f'http://127.0.0.1:{server.server_port}/'
-        c.atomic_text(runtime,json.dumps({'url':url,'pid':os.getpid()}))
-        print('SAPE läuft:',url, '\nDatenbank:',DB,'\nBeenden über die Oberfläche oder Ctrl+C.',flush=True)
-        if not a.no_browser: threading.Timer(.3,lambda:launch_browser(url)).start()
-        try: server.serve_forever()
-        except KeyboardInterrupt: pass
-        finally: server.server_close()
+        (data / 'runtime.json').unlink(missing_ok=True)   # left over from the web version
+        db = data / 'sape.sqlite3'
+        if data == DEFAULT_DATA.resolve() and migrate_library(db, LEGACY_DATA / 'crate.sqlite3'):
+            print('Vorhandene CRATE-Bibliothek übernommen.', flush=True)
+        c.init(db)
+        print('SAPE', VERSION, '\nDatenbank:', db, flush=True)
+        return sape_gui.run(db, data, smoke=a.smoke, screenshot=a.screenshot, server_name=name)
     finally:
-        runtime.unlink(missing_ok=True)
         lock.close()
-if __name__=='__main__': main()
+
+
+if __name__ == '__main__': sys.exit(main())
