@@ -1,0 +1,56 @@
+name: Build macOS apps
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Build self-contained application
+        env:
+          SAPE_PYTHON: python3
+        run: bash scripts/build-macos.sh
+      - name: Smoke test packaged app
+        run: |
+          set -e
+          APP=dist/SAPE.app/Contents/MacOS/SAPE
+          "$APP" --version
+          TESTDIR="$(mktemp -d)"
+          "$APP" --data-dir "$TESTDIR" --port 0 --no-browser > "$TESTDIR/boot.log" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; rm -rf "$TESTDIR"' EXIT
+          for i in {1..60}; do
+            if [ -s "$TESTDIR/runtime.json" ]; then break; fi
+            sleep 1
+          done
+          test -s "$TESTDIR/runtime.json"
+          URL="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$TESTDIR/runtime.json")"
+          curl -fsS "${URL}" | grep 'SAPE'
+          curl -fsS "${URL}api/state" | python -c 'import json,sys; assert "tracks" in json.load(sys.stdin)'
+          curl -fsS "${URL}app.js" >/dev/null
+      - name: Archive macOS application (permissions preserved)
+        run: |
+          mkdir -p release
+          ditto -c -k --sequesterRsrc --keepParent dist/SAPE.app "release/SAPE-macOS-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SAPE-macOS-${{ matrix.arch }}
+          path: release/SAPE-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error

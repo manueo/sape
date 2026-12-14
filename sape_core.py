@@ -1,0 +1,234 @@
+"""Local library and portable playlist export. Native DENONDJ2 is intentionally separate."""
+import hashlib, json, os, re, shutil, sqlite3, subprocess, tempfile, unicodedata, math
+from pathlib import Path
+from datetime import datetime, timezone
+
+EXTS={'.mp3','.wav','.aiff','.aif','.aac','.m4a','.flac','.ogg','.opus','.alac','.mp4'}
+def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
+def connect(path):
+    db=sqlite3.connect(path, timeout=20)
+    db.row_factory=sqlite3.Row
+    db.execute('PRAGMA foreign_keys=ON')
+    return db
+
+def init(path):
+    with connect(path) as db:
+        db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS tracks(
+          id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
+          title TEXT NOT NULL, artist TEXT DEFAULT '', album TEXT DEFAULT '', genre TEXT DEFAULT '',
+          bpm REAL, musical_key TEXT DEFAULT '', energy INTEGER DEFAULT 0, tags TEXT DEFAULT '',
+          notes TEXT DEFAULT '', duration REAL, codec TEXT DEFAULT '', rate INTEGER, channels INTEGER,
+          bits INTEGER, bytes INTEGER, mtime_ns INTEGER, added TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS track_hash ON tracks(fingerprint);
+        CREATE TABLE IF NOT EXISTS playlists(
+          id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
+          smart TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS entries(
+          playlist_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
+          track_id INTEGER REFERENCES tracks(id) ON DELETE CASCADE, position INTEGER NOT NULL,
+          PRIMARY KEY(playlist_id,track_id));
+        """)
+def sha(path):
+    h=hashlib.sha256()
+    with open(path,'rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''): h.update(b)
+    return h.hexdigest()
+def probe(path):
+    result={'title':path.stem, 'artist':'','album':'','genre':'','bpm':None,'musical_key':'',
+            'duration':None,'codec':'','rate':None,'channels':None,'bits':None}
+    if not shutil.which('ffprobe'): return result
+    try:
+        raw=subprocess.run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(path)],
+                           capture_output=True,text=True,timeout=30,check=True)
+        obj=json.loads(raw.stdout); fmt=obj.get('format',{}); stream=next(x for x in obj.get('streams',[]) if x.get('codec_type')=='audio')
+        tags={k.lower():v for k,v in {**stream.get('tags',{}),**fmt.get('tags',{})}.items()}
+        for key in ('title','artist','album','genre'):
+            if tags.get(key): result[key]=str(tags[key])
+        result['musical_key']=str(tags.get('initialkey',tags.get('key','')))
+        for k in ('bpm','tbpm','tempo'):
+            try:
+                v=float(tags[k]); result['bpm']=v if math.isfinite(v) and 0<v<=400 else None; break
+            except (ValueError,KeyError,TypeError): pass
+        result.update(codec=stream.get('codec_name',''), rate=int(stream.get('sample_rate') or 0) or None,
+                      channels=stream.get('channels'), bits=int(stream.get('bits_per_raw_sample') or stream.get('bits_per_sample') or 0) or None)
+        try:
+            v=float(fmt.get('duration',stream.get('duration'))); result['duration']=v if math.isfinite(v) and v>=0 else None
+        except (TypeError,ValueError): pass
+    except (subprocess.SubprocessError,ValueError,KeyError,StopIteration): pass
+    return result
+
+def compatibility(t):
+    if not t['codec'] or not t['rate'] or not t['channels']: return 'unknown'
+    ext=Path(t['path']).suffix.lower()
+    if t['rate']!=44100 or t['channels']!=2: return 'convert'
+    if ext=='.mp3' and t['codec']=='mp3': return 'ok'
+    if ext in ('.aac','.m4a') and t['codec']=='aac': return 'ok'
+    if ext in ('.wav','.aif','.aiff') and t['codec'].startswith('pcm_') and t['bits'] in (16,24): return 'ok'
+    return 'convert'
+
+def decorate(row):
+    t=dict(row); t['compatibility']=compatibility(t); t['missing']=not Path(t['path']).is_file(); return t
+
+def import_paths(db,paths):
+    report={'added':0,'updated':0,'duplicates':0,'errors':[],'ids':[]}
+    seen=set()
+    for root in map(lambda x:Path(x).expanduser(),paths):
+        if not root.exists(): report['errors'].append(f'Nicht gefunden: {root}'); continue
+        candidates=(p for p in root.rglob('*') if p.is_file()) if root.is_dir() else [root]
+        for p in candidates:
+            if p.suffix.lower() not in EXTS: continue
+            try:
+                p=p.resolve()
+                if p in seen: continue
+                seen.add(p); st=p.stat()
+                old=db.execute('SELECT * FROM tracks WHERE path=?',(str(p),)).fetchone()
+                if old and old['mtime_ns']==st.st_mtime_ns and old['bytes']==st.st_size:
+                    report['duplicates']+=1; report['ids'].append(old['id']); continue
+                fp=sha(p)
+                duplicate=db.execute('SELECT id,path FROM tracks WHERE fingerprint=? AND path<>?',(fp,str(p))).fetchall()
+                if not old and any(Path(x['path']).is_file() for x in duplicate):
+                    report['duplicates']+=1; report['ids'].append(next(x['id'] for x in duplicate if Path(x['path']).is_file())); continue
+                if not old and duplicate:
+                    tid=duplicate[0]['id']; db.execute('UPDATE tracks SET path=?,mtime_ns=?,bytes=? WHERE id=?',(str(p),st.st_mtime_ns,st.st_size,tid)); report['updated']+=1; report['ids'].append(tid); continue
+                meta=probe(p)
+                if old:
+                    db.execute('UPDATE tracks SET fingerprint=?,bytes=?,mtime_ns=?,codec=?,rate=?,channels=?,bits=?,duration=? WHERE id=?',
+                               (fp,st.st_size,st.st_mtime_ns,meta['codec'],meta['rate'],meta['channels'],meta['bits'],meta['duration'],old['id']))
+                    report['updated']+=1; report['ids'].append(old['id'])
+                else:
+                    vals={**meta,'path':str(p),'fingerprint':fp,'bytes':st.st_size,'mtime_ns':st.st_mtime_ns,'added':now()}
+                    cur=db.execute('INSERT INTO tracks ('+','.join(vals)+') VALUES ('+','.join('?' for _ in vals)+')',tuple(vals.values()))
+                    report['added']+=1; report['ids'].append(cur.lastrowid)
+                db.commit()
+            except Exception as e: report['errors'].append(f'{p}: {e}')
+    return report
+
+def add_entries(db,pid,ids):
+    if not db.execute('SELECT id FROM playlists WHERE id=? AND smart=\'\'',(pid,)).fetchone(): raise ValueError('Keine bearbeitbare Playlist.')
+    pos=db.execute('SELECT COALESCE(MAX(position),-1)+1 FROM entries WHERE playlist_id=?',(pid,)).fetchone()[0]
+    for tid in ids:
+        db.execute('INSERT OR IGNORE INTO entries VALUES(?,?,?)',(pid,int(tid),pos)); pos+=1
+
+def smart_match(t,r):
+    try:
+        for k in ('bpm_min','bpm_max','energy_min'):
+            val=r.get(k)
+            if val is None or val=='': continue
+            actual=t['energy'] if k=='energy_min' else t['bpm']
+            if actual is None or (actual<float(val) if k.endswith('min') else actual>float(val)): return False
+        for k in ('genre','tags','musical_key'):
+            if r.get(k) and str(r[k]).casefold() not in str(t[k]).casefold(): return False
+        return True
+    except (TypeError,ValueError): return False
+
+def playlist_tracks(db,pid):
+    p=db.execute('SELECT * FROM playlists WHERE id=?',(pid,)).fetchone()
+    if not p: raise ValueError('Playlist nicht gefunden.')
+    if p['smart']:
+        return [dict(t) for t in db.execute('SELECT * FROM tracks ORDER BY title COLLATE NOCASE,id') if smart_match(t,json.loads(p['smart']))]
+    return [dict(t) for t in db.execute('SELECT t.* FROM entries e JOIN tracks t ON t.id=e.track_id WHERE e.playlist_id=? ORDER BY e.position,e.track_id',(pid,))]
+
+def clean(name,limit=100):
+    name=unicodedata.normalize('NFC',str(name))
+    name=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',name).strip(' .')
+    return (name or 'Untitled')[:limit].rstrip(' .') or 'Untitled'
+
+def playlist_label(db,pid):
+    names=[]; seen=set()
+    while pid:
+        if pid in seen: raise ValueError('Playlist-Zyklus.')
+        seen.add(pid)
+        p=db.execute('SELECT * FROM playlists WHERE id=?',(pid,)).fetchone()
+        if not p: break
+        names.append(clean(p['name'],40)); pid=p['parent_id']
+    return ' - '.join(reversed(names))
+
+def managed_dir(target):
+    target=Path(target).expanduser().resolve()
+    if not target.is_dir(): raise ValueError('Zielordner existiert nicht.')
+    root=target/'SAPE_EXPORT'
+    legacy=target/'CRATE_EXPORT'
+    # Reuse a previously managed portable export rather than duplicating its tracks.
+    if not root.exists() and not legacy.is_symlink() and (legacy/'.crate-export.json').is_file():
+        root=legacy
+    if root.is_symlink(): raise ValueError('Exportordner ist ein Symlink.')
+    root.mkdir(exist_ok=True)
+    marker=root/('.crate-export.json' if root==legacy else '.sape-export.json')
+    if not marker.exists() and any(root.iterdir()): raise ValueError('SAPE_EXPORT existiert ohne SAPE-Manifest. Bitte anderes Ziel wählen.')
+    if marker.is_symlink(): raise ValueError('Manifest ist ein Symlink.')
+    return target,root,marker
+
+def atomic_text(path,content):
+    if path.is_symlink(): raise ValueError('Symlink als Ziel nicht erlaubt.')
+    fd,tmp=tempfile.mkstemp(prefix='.sape-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8',newline='\n') as f: f.write(content); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def export_plan(db,pids,convert):
+    if not pids: raise ValueError('Mindestens eine Playlist wählen.')
+    picks={int(pid):playlist_tracks(db,int(pid)) for pid in pids}
+    tracks={t['id']:t for ts in picks.values() for t in ts}
+    missing=[t['title'] for t in tracks.values() if not Path(t['path']).is_file()]
+    warnings=[t['title'] for t in tracks.values() if compatibility(t)!='ok']
+    return picks,tracks,missing,warnings
+
+def portable_export(db,target,pids,convert=False):
+    picks,tracks,missing,warnings=export_plan(db,pids,convert)
+    if missing: raise ValueError('Fehlende Dateien: '+', '.join(missing[:8]))
+    if convert and warnings and not shutil.which('ffmpeg'): raise ValueError('FFmpeg fehlt für die Konvertierung.')
+    target,root,marker=managed_dir(target)
+    manifest=json.loads(marker.read_text()) if marker.exists() else {'format':1,'tracks':{},'playlists':{}}
+    if manifest.get('format')!=1: raise ValueError('Unbekannte Manifestversion.')
+    for d in (root/'Music',root/'Playlists'):
+        if d.is_symlink(): raise ValueError('Symlink im Exportordner.')
+        d.mkdir(exist_ok=True)
+    if not marker.exists(): atomic_text(marker,json.dumps(manifest,indent=2))
+    copied=converted=skipped=0; rels={}
+    for tid,t in tracks.items():
+        src=Path(t['path']); st=src.stat()
+        if st.st_mtime_ns!=t['mtime_ns'] or st.st_size!=t['bytes'] or sha(src)!=t['fingerprint']:
+            raise ValueError(f'Quelldatei geändert: {src.name}. Bitte erneut importieren.')
+        trans=bool(convert and compatibility(t)!='ok')
+        ext='.mp3' if trans else src.suffix.lower()
+        name=f"{clean(t['artist']+' - '+t['title'],75)}_{t['fingerprint'][:16]}{'_441' if trans else ''}{ext}"
+        rel='Music/'+name; dst=root/rel; rels[tid]=rel
+        previous=manifest['tracks'].get(rel,{})
+        if dst.is_symlink(): raise ValueError('Symlink im Exportziel.')
+        if dst.exists() and previous.get('source')==t['fingerprint'] and previous.get('output')==sha(dst): skipped+=1; continue
+        if dst.exists() and not previous: raise ValueError(f'Unbekannte Datei am Ziel: {name}')
+        estimate=max(st.st_size,int((t['duration'] or 0)*40000)+1024*1024) if trans else st.st_size
+        if shutil.disk_usage(root).free<estimate+1024*1024: raise ValueError('Nicht genügend freier Speicher am Ziel.')
+        if not trans and st.st_size>=2**32: raise ValueError('Datei überschreitet FAT32-Limit.')
+        fd,tmp=tempfile.mkstemp(prefix='.sape-',suffix=ext,dir=dst.parent); os.close(fd)
+        try:
+            if trans:
+                run=subprocess.run(['ffmpeg','-v','error','-y','-i',str(src),'-map','0:a:0','-ar','44100','-ac','2','-c:a','libmp3lame','-b:a','320k',tmp],capture_output=True,text=True)
+                if run.returncode: raise ValueError('FFmpeg: '+run.stderr[-500:])
+                converted+=1
+            else: shutil.copy2(src,tmp); copied+=1
+            if os.path.getsize(tmp)>=2**32: raise ValueError('Exportdatei überschreitet FAT32-Limit.')
+            with open(tmp,'rb') as f: os.fsync(f.fileno())
+            fp=sha(tmp); os.replace(tmp,dst)
+            manifest['tracks'][rel]={'source':t['fingerprint'],'output':fp}
+            atomic_text(marker,json.dumps(manifest,indent=2,ensure_ascii=False))
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+    for pid,ts in picks.items():
+        # Stable ID prevents name collisions; renamed playlists leave old exports untouched.
+        name=f'{clean(playlist_label(db,pid),100)}_{pid}.m3u8'
+        lines=['#EXTM3U']
+        for t in ts:
+            label=(t['artist']+' - '+t['title']).replace('\r',' ').replace('\n',' ')
+            lines.extend([f"#EXTINF:{int(t['duration'] or 0)},{label}",'../'+rels[t['id']]])
+        p=root/'Playlists'/name
+        if p.exists() and name not in manifest['playlists']: raise ValueError('Unbekannte Playlist am Ziel: '+name)
+        atomic_text(p,'\n'.join(lines)+'\n')
+        manifest['playlists'][name]={'id':pid,'tracks':len(ts)}
+        atomic_text(marker,json.dumps(manifest,indent=2,ensure_ascii=False))
+    return {'path':str(root),'copied':copied,'converted':converted,'skipped':skipped,'playlists':len(picks),
+            'warnings':warnings if not convert else [],'native':False,'message':'Portabler Export, keine DENONDJ2-Datenbank.'}

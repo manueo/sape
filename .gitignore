@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv*/
+build/
+dist/
+release/
+*.spec
+.DS_Store
+*.sqlite*
+runtime.json
+instance.lock
+*.log
