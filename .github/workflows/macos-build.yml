@@ -21,6 +21,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install analysis dependency
+        run: python -m pip install -r requirements.txt
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Build self-contained application
@@ -43,7 +45,7 @@ jobs:
           test -s "$TESTDIR/runtime.json"
           URL="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$TESTDIR/runtime.json")"
           curl -fsS "${URL}" | grep 'SAPE'
-          curl -fsS "${URL}api/state" | python -c 'import json,sys; assert "tracks" in json.load(sys.stdin)'
+          curl -fsS "${URL}api/state" | python -c 'import json,sys; s=json.load(sys.stdin); assert "tracks" in s and "bpm_ranges" in s'
           curl -fsS "${URL}app.js" >/dev/null
       - name: Archive macOS application (permissions preserved)
         run: |

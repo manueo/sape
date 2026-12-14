@@ -19,7 +19,7 @@ mkdir -p "$OUT"
   --distpath "$WORK/dist" --workpath "$WORK/build" --specpath "$WORK" "$ROOT/app.py"
 APP="$WORK/dist/SAPE.app"
 test -x "$APP/Contents/MacOS/SAPE"
-test "$("$APP/Contents/MacOS/SAPE" --version)" = 'SAPE 0.2.0'
+test "$("$APP/Contents/MacOS/SAPE" --version)" = 'SAPE 0.3.0'
 /usr/bin/codesign --verify --deep --strict "$APP"
 DEST="$OUT/SAPE.app"
 if [[ -e "$DEST" ]]; then

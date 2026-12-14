@@ -1,106 +1,90 @@
 <p align="center"><img src="packaging/SAPE.png" alt="SAPE icon" width="110"></p>
 
-# SAPE — Standalone Audio Player Exporter
+# SAPE — Standalone Player Engine
 
-**One library. Any player.**
+**Prepare your music for the Denon MCX8000 in standalone mode, without Engine Prime.**
 
-A local-first DJ music library manager and exporter, starting with the Denon MCX8000. Create playlists once; export them to physical USB drives, virtual disk images or directories. The application runs a local Python server and opens the interface in your browser. No account or cloud service is required.
+Denon no longer supports the MCX8000 in its current software. SAPE is a local-first replacement: a music library with Engine-Prime-style track analysis (tempo, beatgrid, key, loudness, waveform, cue) and an exporter for USB drives. No account, no cloud.
 
-> **Status: 0.2.0 / early development.** The generic M3U8 and audio-file export works. Native MCX8000 DENONDJ2 compatibility is not implemented or claimed yet. Other player adapters are planned, not available.
+> **Status: 0.3.0 / early development.** Library, analysis and the generic export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2 / Engine Library) is **not** written yet: it will be implemented from a real reference stick, not guessed.
 
 [Deutsch](README.de.md)
 
+## Track analysis
+
+Like Engine Prime before an export, SAPE analyses every track locally:
+
+| Value | Method |
+| --- | --- |
+| **Tempo (BPM)** | Spectral-flux onsets; candidates from autocorrelation (incl. 2x, 1/2, 3/2, 2/3), chosen by harmonic periodicity over windows (tolerates live drift), refined to 0.001 BPM over the whole track, snapped to integer/half BPM when the audio agrees. |
+| **Beatgrid** | Constant grid; phase from the kick (low band), then pulled onto the transient. Downbeat (bar start) from section changes. |
+| **Key** | HPCP-style pitch-class profile (whitened peaks, subharmonics, tuning estimate), Temperley profiles. Shown as Camelot (8A) and notation (Am). |
+| **Loudness** | Integrated LUFS according to ITU-R BS.1770 / EBU R128 (gating, K-weighting). |
+| **Waveform** | 3-band overview (low/mid/high), stored with a high-resolution version for later use. |
+| **Cue** | First beat of the grid at the first sound. |
+
+BPM ranges like in Engine (78–155, 88–175, …) can be chosen when octave errors occur (e.g. hip-hop 80 vs 160 BPM). Uncertain values are shown in italics.
+
+Validation: on synthetic tracks with known values, tempo, grid (< 1 ms), downbeat, key and loudness (exact BS.1770 reference values) are correct. On 10 real pop/hip-hop tracks, tempo matched the Essentia reference library, loudness was within ±0.1 dB, and the key matched in 7–8 of 10 cases. Key detection remains a hard problem, so check it by ear when in doubt. Grid lines sit within ±10 ms of the measured transients. Tracks played by a live drummer drift against any constant grid (this applies to Engine too).
+
+Requires `numpy` (bundled in the app) and **FFmpeg** for decoding: `brew install ffmpeg`. About 1 s per track, several tracks in parallel.
+
 ## Install on macOS
 
-### Option A: Install from source (one script)
+**Option A: build locally (one script).** Double-click **INSTALL.command** (or `bash INSTALL.command`). It finds Python 3.10+, builds a self-contained `SAPE.app` with PyInstaller in a temporary environment and installs it to `~/Applications` (the previous app is backed up, the library stays). Offers to install FFmpeg via Homebrew.
 
-Download/unzip this repository. On macOS, double-click **INSTALL.command**, or execute:
+**Option B: GitHub Actions.** The workflow *Build macOS apps* (manual or on `v*` tags) builds arm64 and x86_64 ZIPs. Ad-hoc signed, **not notarized**. FFmpeg is not bundled.
 
-```bash
-bash INSTALL.command
-```
-
-The installer discovers Python 3.10+ (3.12 recommended), builds a standalone `SAPE.app` using PyInstaller in an isolated temporary environment, installs it into `~/Applications/SAPE.app` and opens it. The build needs internet access for build dependencies. If Homebrew is already installed, the installer offers to install missing Python and FFmpeg, with confirmation. It does not require administrator access to install SAPE itself. If Python is entirely absent and Homebrew is unavailable, install Python from [python.org](https://www.python.org/downloads/macos/) or use the standalone build below.
-
-Afterward, launch SAPE from Finder or Spotlight without starting a terminal. Installed app contains its own Python runtime. It does not need the original repository. Updates replace only SAPE's own application and back up the old application; the library remains intact. Quit running SAPE before updating. Closing the browser tab does not quit the background server — use the power button in the top bar.
-
-### Option B: Standalone app (no Python installation required)
-
-The GitHub Actions workflow **Build macOS apps** builds separate Apple Silicon (arm64) and Intel (x86_64) artifacts, each containing `SAPE.app`. Run the workflow manually or push a version tag (e.g. `v0.2.0`). Download the matching artifact, extract its inner ZIP and move SAPE.app to Applications. The workflow validates the bundled executable and performs a localhost smoke test; it does not automatically publish a release. Attach the resulting ZIPs to a GitHub Release when you're ready.
-
-The app is ad-hoc signed, **not Apple-notarized**. macOS may require additional approval for a downloaded app. Verify the source before opening; don't disable SIP or Gatekeeper globally. The installer builds locally and is useful while release signing isn't set up. The included macOS workflow has not yet been executed in this project.
-
-Both app distributions contain the Python runtime and static UI. **FFmpeg/ffprobe are external optional tools** for audio metadata, conversion and certain previews; they are not bundled:
+**Option C: from source (macOS/Linux):**
 
 ```bash
-brew install ffmpeg
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python app.py        # or double-click START.command (uses .venv if present)
 ```
 
-Core library, manual metadata, playlists and generic copying work without FFmpeg. Optional automatic BPM/key analysis (librosa) is currently available in source mode only, not in the standalone app build.
-
-### Option C: Run source (macOS / Linux)
-
-```bash
-python3 app.py
-```
-
-Or double-click `START.command` on macOS. Python 3.10+ required. For optional analysis (Python 3.11/3.12 recommended):
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-analysis.txt
-python app.py
-```
+Without numpy the library works; only analysis is unavailable.
 
 ## Features
 
-- Local SQLite library; original audio files stay in place.
-- Import music folders, avoid byte-identical duplicates, find missing files, edit metadata in the database.
-- Nested and smart playlists, drag-and-drop, reorder, search, track preview.
-- Optional BPM/key estimation in source mode; estimates may need manual correction.
-- Generic incremental exports, portable M3U8 playlists and optional stereo 44.1 kHz MP3 conversion.
-- Export targets: USB, virtual disk images, local folders. No deletion of unrelated files.
-- Export architecture designed for player-specific adapters. `mcx8000.py` intentionally rejects native exports until its format is verified.
-
-## Player compatibility
+- Local SQLite library; originals stay where they are. SHA-256 detects identical files, missing files are listed.
+- Analysis on demand or automatically after import; table with BPM, Camelot key, LUFS; overview waveform with grid, cue and click-to-seek.
+- Nested and smart playlists (BPM, energy, genre, tags, key; `8A` and `Am` are equivalent), drag & drop, search, preview.
+- Incremental portable export (`SAPE_EXPORT/` with Music/, Playlists/*.m3u8, manifest), optional conversion to MP3 320 kbit/s 44.1 kHz. FLAC is not supported by the MCX8000 and is marked CONVERT.
+- Never deletes foreign files on the target.
 
 | Target | Status |
 | --- | --- |
 | Generic audio + M3U8 | Implemented |
-| Denon MCX8000 / DENONDJ2 | Research / native export pending |
-| Additional players | Planned |
+| Denon MCX8000 (native library incl. analysis data) | Pending reference stick, see below |
 
-The generic export is **not** a replacement for a confirmed MCX8000-compatible standalone library. See [German guide](README.de.md) for details and reference capture.
+## Architecture
 
-## Data and upgrade
+- `app.py`: local HTTP server (loopback only, host and write-token checks); UI in the browser
+- `sape_core.py`: database, import, compatibility, portable export
+- `sape_analysis.py`: analysis engine (numpy + FFmpeg)
+- `mcx8000.py`: native exporter boundary, intentionally blocked
+- `inspect_denon.py`: read-only collector for an Engine Prime reference stick
+- `static/`: UI without external assets
+- `tests/`: unit tests, synthetic test tracks (`synth.py`), HTTP smoke test
 
-- macOS: `~/Library/Application Support/SAPE/sape.sqlite3`
-- Linux: `~/.local/share/SAPE/sape.sqlite3`
-- An existing CRATE 0.1 library is copied into SAPE at first launch, when using the default data directory. The old database is left untouched.
-- New export targets use `SAPE_EXPORT/`. Existing recognized `CRATE_EXPORT/` folders are reused if no new SAPE export folder exists. Existing Denon directories are untouched.
-- Use the power button to quit safely; active import/analysis/export jobs prevent shutdown.
-- Launch with a custom directory for experiments: `python3 app.py --data-dir /tmp/sape-test --port 8766`.
-- The local server listens only on loopback.
-
-## Development / packaging
+Data: `~/Library/Application Support/SAPE/sape.sqlite3` (macOS), `~/.local/share/SAPE/` (Linux). Test instance: `python3 app.py --data-dir /tmp/sape-test --port 8766`.
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 tests/http_smoke.py  # requires ffmpeg
-bash scripts/build-macos.sh  # macOS only; creates dist/SAPE.app
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python tests/http_smoke.py     # needs FFmpeg
+bash scripts/build-macos.sh              # macOS, creates dist/SAPE.app
 ```
 
-Source, macOS installer, platform-specific build workflow and app icon are included.
+## Native MCX8000 export: reference stick
 
-Tomorrow's reference inspector is included in the repository:
+Prepare a USB stick with Engine Prime 1.6.1 (MCX8000 compatibility enabled, 2–3 analysed tracks, two playlists sharing a track), then:
 
 ```bash
-python3 inspect_denon.py "/Volumes/YOUR_USB"
+python3 inspect_denon.py "/Volumes/YOUR_STICK" --out ~/Desktop/MCX8000-reference.zip
 ```
 
-See README.de.md for the reference export steps. It excludes known audio files/signatures, but the resulting ZIP may contain metadata and paths; review it before sharing.
+Read-only; audio is excluded, but metadata and paths may be included. Review before sharing. Details in [README.de.md](README.de.md).
 
-## License and project status
+## License
 
-SAPE is intended for open-source publication. The repository owner must select and add the actual project license before publishing (MIT is a suggested permissive choice). No third-party audio assets, vendor firmware or vendor code are included. Python and PyInstaller retain their respective upstream licenses; FFmpeg is a separate optional dependency. No affiliation with Denon DJ or other hardware vendors.
+No license has been chosen yet. Until one is added, the code is "all rights reserved" even though the repository is public. MIT would be a simple permissive option. No affiliation with Denon DJ / inMusic.
