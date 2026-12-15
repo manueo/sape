@@ -159,7 +159,7 @@ class Gui(unittest.TestCase):
         idx = self.w.proxy.index(0, COL['quality'])
         self.assertEqual(idx.data(), 'WAV 16/22.05')
         self.assertTrue(self.w.proxy.index(0, COL['bytes']).data().endswith('MB'))
-        self.assertEqual(self.w.proxy.index(0, COL['compat']).data(), '→ MP3')   # 22.05 kHz: converted on export only
+        self.assertEqual(self.w.proxy.index(0, COL['compat']).data(), '→ WAV')   # lossless at 22.05 kHz: WAV 44.1, on export only
 
         # a click on the third dot sets energy 3 without selecting the row; clicking it again later clears it
         tv.clearSelection()

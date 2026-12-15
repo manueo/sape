@@ -19,7 +19,7 @@ from sape_theme import C
 from sape_widgets import (COL, COLUMNS, INLINE, TRACK_ROLE, DetailWave, EnergyDelegate, InlineDelegate, KeyDelegate,
                           NavTree, OverviewWave, TrackModel, TrackProxy, TrackTable, bpm_text, fmt_time, size_text, tag_list)
 
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 AUDIO_FILTER = 'Audio (' + ' '.join('*' + e for e in sorted(c.EXTS)) + ')'
 VIEWS = [('all', '▤  Alle Tracks'), ('recent', '◷  Neu hinzugefügt'), ('unanalyzed', '⌁  Nicht analysiert'), ('missing', '⚠  Fehlende Dateien')]
 
@@ -175,7 +175,7 @@ class ExportDialog(QDialog):
                 node.addChild(it); walk(p['id'], it)
         walk(None, self.tree.invisibleRootItem())
         self.tree.expandAll(); lay.addWidget(QLabel('Playlists')); lay.addWidget(self.tree, 1)
-        self.convert = QCheckBox('Für den MCX8000 konvertieren („→ MP3“-Tracks als MP3 320 kbps, 44.1 kHz)')
+        self.convert = QCheckBox('Für den MCX8000 konvertieren (verlustfreie Quellen → WAV 44.1, sonst → MP3 320)')
         self.convert.setChecked(True); lay.addWidget(self.convert)
         self.plan = QLabel(); self.plan.setProperty('role', 'hint'); self.plan.setWordWrap(True); lay.addWidget(self.plan)
         bb = QDialogButtonBox(); self.go = bb.addButton('Synchronisieren', QDialogButtonBox.ButtonRole.AcceptRole); bb.addButton(QDialogButtonBox.StandardButton.Cancel)
@@ -202,8 +202,11 @@ class ExportDialog(QDialog):
         try: picks, tracks, missing, warnings = c.export_plan(self.db, ids, self.convert.isChecked())
         except ValueError as e: self.plan.setText(str(e)); self.go.setEnabled(False); return
         txt = f"{len(tracks)} Tracks · {len(picks)} Playlists · {size_text(sum(t['bytes'] for t in tracks.values()))} Originaldaten"
-        if warnings: txt += (f"\n{len(warnings)} Track(s) werden jetzt beim Export zu MP3 konvertiert, {len(tracks) - len(warnings)} unverändert kopiert. Die Originale bleiben, wie sie sind."
-                             if self.convert.isChecked() else f"\n{len(warnings)} Track(s) werden unverändert kopiert und laufen am MCX8000 eventuell nicht.")
+        if warnings and self.convert.isChecked():
+            n = c.conversion_counts(tracks)
+            parts = [f"{n['wav']} → WAV 44.1 (verlustfrei)" if n['wav'] else '', f"{n['mp3']} → MP3 320" if n['mp3'] else '', f"{n['copy']} unverändert" if n['copy'] else '']
+            txt += '\nBeim Export: ' + ', '.join(x for x in parts if x) + '. Die Originale bleiben, wie sie sind.'
+        elif warnings: txt += f"\n{len(warnings)} Track(s) werden unverändert kopiert und laufen am MCX8000 eventuell nicht."
         if missing: txt += '\nFehlende Dateien: ' + ', '.join(missing[:6])
         self.plan.setText(txt); self.go.setEnabled(bool(self.target.text().strip()) and not missing)
 

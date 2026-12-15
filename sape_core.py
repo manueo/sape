@@ -1,5 +1,5 @@
 """Local library and portable playlist export. Native DENONDJ2 is intentionally separate."""
-import hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, math
+import contextlib, functools, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, math
 import sape_analysis
 from pathlib import Path
 from datetime import datetime, timezone
@@ -13,7 +13,7 @@ def connect(path):
     return db
 
 def init(path):
-    with connect(path) as db:
+    with contextlib.closing(connect(path)) as db, db:
         db.executescript("""
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS tracks(
@@ -90,11 +90,38 @@ def format_name(t):
     if codec.startswith('pcm_'): return 'AIFF' if ext in ('.aif','.aiff') else 'WAV'
     return LOSSLESS.get(codec) or LOSSY.get(codec) or (codec.upper() if codec else ext.lstrip('.').upper())
 
+def is_lossless(t):
+    codec=(t.get('codec') or '').lower()
+    return codec.startswith('pcm_') or codec in LOSSLESS
+
+def conversion(t):
+    """What the export writes for the MCX8000: None = copy unchanged, else the target format.
+    Lossless sources stay lossless (WAV 44.1 kHz, 16 or 24 bit like the source); lossy sources
+    that need converting become MP3 320 (WAV would only be bigger, not better)."""
+    if compatibility(t)!='convert': return None
+    if is_lossless(t):
+        bits=24 if (t.get('bits') or 16)>16 else 16
+        return {'kind':'wav','ext':'.wav','bits':bits,'label':f'WAV {bits}/44.1','codec':['-c:a',f'pcm_s{bits}le']}
+    return {'kind':'mp3','ext':'.mp3','bits':None,'label':'MP3 320 kbps','codec':['-c:a','libmp3lame','-b:a','320k']}
+
+@functools.lru_cache(maxsize=1)
+def _soxr():
+    try: return 'enable-libsoxr' in subprocess.run(['ffmpeg','-hide_banner','-buildconf'],capture_output=True,text=True,timeout=10).stdout
+    except (OSError,subprocess.SubprocessError): return False
+
+def ffmpeg_args(src,dst,t,conv):
+    """FFmpeg command for one converted export file: 44.1 kHz stereo, high-quality resampling, dither to 16 bit."""
+    resample='resampler=soxr:precision=28' if _soxr() else 'filter_size=64:phase_shift=10:cutoff=0.97'
+    af=[]
+    if t.get('rate')!=44100 or (conv['bits']==16 and (t.get('bits') or 16)>16):
+        af=['-af',f'aresample=44100:{resample}'+(':dither_method=triangular' if conv['bits']==16 else '')]
+    return ['ffmpeg','-v','error','-y','-i',str(src),'-map','0:a:0','-map_metadata','0',*af,'-ar','44100','-ac','2',*conv['codec'],str(dst)]
+
 def quality(t):
     """(label, sort value in kbps, details) — e.g. 'MP3 320 kbps', 'WAV 16/44.1', 'FLAC 24/96'."""
     codec=(t.get('codec') or '').lower(); name=format_name(t)
     rate,bits,ch,br=t.get('rate'),t.get('bits'),t.get('channels'),t.get('bitrate')
-    lossless=codec.startswith('pcm_') or codec in LOSSLESS
+    lossless=is_lossless(t)
     if lossless:
         label=f'{name} {bits}/{_khz(rate)}' if bits and rate else f'{name} {_khz(rate)} kHz' if rate else name
         kbps=(rate or 0)*(bits or 16)*(ch or 2)/1000
@@ -121,7 +148,9 @@ def compat_reason(t):
     elif codec.startswith('pcm_') and t.get('bits') not in (16,24): why.append(f"{t.get('bits')} bit statt 16/24 bit")
     if t.get('rate') and t['rate']!=44100: why.append(f"{_khz(t['rate'])} kHz statt 44.1 kHz")
     if t.get('channels') and t['channels']!=2: why.append('Mono' if t['channels']==1 else f"{t['channels']} Kanäle")
-    return ('; '.join(why) or 'Nicht MCX-tauglich')+'.\nErst beim Export entsteht eine MP3 (320 kbps, 44.1 kHz) auf dem Ziel. Das Original bleibt unverändert.'
+    conv=conversion(t)
+    target=f"eine verlustfreie {conv['label']}" if conv['kind']=='wav' else 'eine MP3 320 kbps, 44.1 kHz'
+    return ('; '.join(why) or 'Nicht MCX-tauglich')+f'.\nErst beim Export entsteht {target} auf dem Ziel. Das Original bleibt unverändert.'
 
 def fill_bitrates(db,progress=None,stop=None):
     """Probe tracks imported before bitrates were stored. Runs in the background, a few per second."""
@@ -330,6 +359,12 @@ def export_plan(db,pids,convert):
     warnings=[t['title'] for t in tracks.values() if compatibility(t)!='ok']
     return picks,tracks,missing,warnings
 
+def conversion_counts(tracks):
+    """{'wav': n, 'mp3': n, 'copy': n} for an export plan with conversion on."""
+    out={'wav':0,'mp3':0,'copy':0}
+    for t in tracks.values(): out[(conversion(t) or {'kind':'copy'})['kind']]+=1
+    return out
+
 def portable_export(db,target,pids,convert=False):
     picks,tracks,missing,warnings=export_plan(db,pids,convert)
     if missing: raise ValueError('Fehlende Dateien: '+', '.join(missing[:8]))
@@ -346,21 +381,23 @@ def portable_export(db,target,pids,convert=False):
         src=Path(t['path']); st=src.stat()
         if st.st_mtime_ns!=t['mtime_ns'] or st.st_size!=t['bytes'] or sha(src)!=t['fingerprint']:
             raise ValueError(f'Quelldatei geändert: {src.name}. Bitte erneut importieren.')
-        trans=bool(convert and compatibility(t)!='ok')
-        ext='.mp3' if trans else src.suffix.lower()
+        conv=conversion(t) if convert else None
+        trans=conv is not None
+        ext=conv['ext'] if trans else src.suffix.lower()
         name=f"{clean(t['artist']+' - '+t['title'],75)}_{t['fingerprint'][:16]}{'_441' if trans else ''}{ext}"
         rel='Music/'+name; dst=root/rel; rels[tid]=rel
         previous=manifest['tracks'].get(rel,{})
         if dst.is_symlink(): raise ValueError('Symlink im Exportziel.')
         if dst.exists() and previous.get('source')==t['fingerprint'] and previous.get('output')==sha(dst): skipped+=1; continue
         if dst.exists() and not previous: raise ValueError(f'Unbekannte Datei am Ziel: {name}')
-        estimate=max(st.st_size,int((t['duration'] or 0)*40000)+1024*1024) if trans else st.st_size
+        per_sec=44100*2*conv['bits']//8 if trans and conv['kind']=='wav' else 40000
+        estimate=int((t['duration'] or 0)*per_sec)+1024*1024 if trans else st.st_size
         if shutil.disk_usage(root).free<estimate+1024*1024: raise ValueError('Nicht genügend freier Speicher am Ziel.')
         if not trans and st.st_size>=2**32: raise ValueError('Datei überschreitet FAT32-Limit.')
         fd,tmp=tempfile.mkstemp(prefix='.sape-',suffix=ext,dir=dst.parent); os.close(fd)
         try:
             if trans:
-                run=subprocess.run(['ffmpeg','-v','error','-y','-i',str(src),'-map','0:a:0','-ar','44100','-ac','2','-c:a','libmp3lame','-b:a','320k',tmp],capture_output=True,text=True)
+                run=subprocess.run(ffmpeg_args(src,tmp,t,conv),capture_output=True,text=True)
                 if run.returncode: raise ValueError('FFmpeg: '+run.stderr[-500:])
                 converted+=1
             else: shutil.copy2(src,tmp); copied+=1

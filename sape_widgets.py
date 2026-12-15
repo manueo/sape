@@ -27,7 +27,7 @@ COL = {key: i for i, (_, key, _) in enumerate(COLUMNS)}
 INLINE = ('genre', 'tags')              # edited in place with a double click
 PLAY_ON_DOUBLE_CLICK = ('title', 'artist')
 # MCX column: what happens to the file on export. Conversion only ever happens there, on the target.
-COMPAT = {'ok': ('OK', 'green'), 'convert': ('→ MP3', 'warn'), 'unknown': ('?', 'muted'), 'missing': ('fehlt', 'danger')}
+COMPAT = {'ok': ('OK', 'green'), 'convert': ('→ WAV', 'warn'), 'unknown': ('?', 'muted'), 'missing': ('fehlt', 'danger')}
 ENERGY_DOT, ENERGY_STEP, ENERGY_PAD = 10, 14, 6
 LAST = 1e12  # sorts empty values to the end
 
@@ -97,7 +97,9 @@ class TrackModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.DisplayRole: return COLUMNS[section][0].upper()
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'lufs': return 'Integrierte Lautheit (EBU R128)'
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'compat':
-                return 'Was beim Export für den MCX8000 passiert:\nOK = wird unverändert kopiert\n→ MP3 = wird erst beim Export als MP3 320 kbps auf das Ziel konvertiert (Original bleibt)'
+                return ('Was beim Export für den MCX8000 passiert (das Original bleibt immer unverändert):\n'
+                        'OK = wird unverändert kopiert\n→ WAV = verlustfreie Quelle, wird als WAV 44.1 kHz geschrieben\n'
+                        '→ MP3 = verlustbehaftete Quelle (z. B. OGG), wird als MP3 320 kbps geschrieben')
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] in INLINE: return 'Doppelklick zum Bearbeiten'
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'energy': return 'Klick auf einen Kreis setzt die Energy (nochmal klicken: 0)'
         return None
@@ -133,7 +135,9 @@ class TrackModel(QAbstractTableModel):
             if key == 'duration': return fmt_time(t['duration'])
             if key == 'quality': return t['_quality'][0]
             if key == 'bytes': return size_text(t.get('bytes'))
-            if key == 'compat': return COMPAT['missing' if t['missing'] else t['compatibility']][0]
+            if key == 'compat':
+                if not t['missing'] and t['compatibility'] == 'convert': return '→ ' + core.conversion(t)['kind'].upper()
+                return COMPAT['missing' if t['missing'] else t['compatibility']][0]
             if key == 'artist': return (t.get('artist') or '').replace(';', ', ')   # multi-artist tags
             return t.get(key) or ''
         if role == SORT_ROLE:

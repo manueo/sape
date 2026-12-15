@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """SAPE — Standalone Player Engine. Entry point of the desktop app (Qt)."""
-import argparse, fcntl, hashlib, os, sqlite3, sys
+import argparse, contextlib, fcntl, hashlib, os, sqlite3, sys
 from pathlib import Path
 import sape_core as c
 
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 DEFAULT_DATA = Path.home() / ('Library/Application Support/SAPE' if sys.platform == 'darwin' else '.local/share/SAPE')
 LEGACY_DATA = Path.home() / ('Library/Application Support/CRATE' if sys.platform == 'darwin' else '.local/share/CRATE')
 if sys.platform == 'darwin':
@@ -19,7 +19,7 @@ def migrate_library(destination, legacy):
     # A prior interrupted migration is local temporary data only.
     temp.unlink(missing_ok=True)
     try:
-        with sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True) as old, sqlite3.connect(temp) as new:
+        with contextlib.closing(sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True)) as old, contextlib.closing(sqlite3.connect(temp)) as new:
             old.backup(new)
             if new.execute('PRAGMA integrity_check').fetchone()[0] != 'ok': raise ValueError('Alte Bibliothek fehlerhaft.')
         os.replace(temp, destination)

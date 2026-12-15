@@ -6,7 +6,7 @@
 
 Denon unterstützt den MCX8000 in der aktuellen Software nicht mehr. SAPE ist ein lokaler Ersatz: native Mac-App (Qt) mit Musikbibliothek, Track-Analyse wie in Engine Prime (Tempo, Beatgrid, Tonart, Lautheit, Waveform, Cue), Vorhör-Player und Export auf USB-Sticks. Kein Konto, keine Cloud, kein Browser.
 
-> **Stand: 0.5.0 / frühe Entwicklung.** Bibliothek, Analyse und generischer Export (Audiodateien + M3U8) funktionieren. Das native MCX8000-Format (DENONDJ2 / Engine Library) wird **noch nicht** geschrieben – es wird anhand eines echten Referenzsticks umgesetzt, nicht geraten.
+> **Stand: 0.5.1 / frühe Entwicklung.** Bibliothek, Analyse und generischer Export (Audiodateien + M3U8) funktionieren. Das native MCX8000-Format (DENONDJ2 / Engine Library) wird **noch nicht** geschrieben – es wird anhand eines echten Referenzsticks umgesetzt, nicht geraten.
 
 [English README](README.md)
 
@@ -52,10 +52,10 @@ Beide Starter nutzen dieselbe Bibliothek. Ein zweiter Start holt das laufende Fe
 - Analyse automatisch nach dem Import oder über das Menü *Analyse*; abbrechbar, die App bleibt dabei bedienbar.
 - Tabelle mit BPM, Camelot-Tonart (farbig wie das Camelot-Rad), LUFS, Energy, Genre, Tags, Qualität (z. B. `MP3 320 kbps`, `WAV 16/44.1`, `FLAC 24/96`), Dateigröße und MCX-Spalte. Sortieren, Spalten verschieben, per Rechtsklick auf die Kopfzeile ein-/ausblenden, Suche über alle Felder (auch `8A` oder `flac`).
 - Energy direkt in der Liste per Klick auf die Kreise setzen (nochmal auf denselben Kreis: 0). Genre und Tags per Doppelklick im Feld bearbeiten, mit Vorschlägen aus der Bibliothek. Doppelklick auf Titel oder Künstler spielt den Track.
-- MCX-Spalte: `OK` = der MCX8000 spielt die Datei so, wie sie ist. `→ MP3` = Format, das laut SAPE-Regeln nicht passt (z. B. FLAC, nicht 44.1 kHz, Mono). Konvertiert wird erst beim Export, nur auf dem Ziel; das Original bleibt unverändert. Der Tooltip nennt den Grund.
+- MCX-Spalte: `OK` = der MCX8000 spielt die Datei so, wie sie ist. `→ WAV` / `→ MP3` = Format, das laut SAPE-Regeln nicht passt (z. B. FLAC, nicht 44.1 kHz, Mono). Konvertiert wird erst beim Export, nur auf dem Ziel; das Original bleibt unverändert. Verlustfreie Quellen (FLAC, ALAC, WAV/AIFF mit anderer Rate) werden zu WAV 44.1 kHz in 16 oder 24 bit wie die Quelle, verlustbehaftete (z. B. OGG, MP3 mit 48 kHz) zu MP3 320 kbps. Aus einer MP3 eine WAV zu machen, brächte keine Qualität zurück, nur größere Dateien. Der Tooltip nennt den Grund.
 - Player wie am Deck: scrollende Detail-Waveform mit Beatgrid und Taktnummern (Mausrad zoomt 2–32 s, Ziehen scrubbt), Übersichts-Waveform mit Phrasenlinien (Klick springt), CUE-Taste. Ein Track lädt am Cue-Punkt.
 - Verschachtelte und Smart-Playlists (BPM, Energy, Genre, Tags, Tonart; `8A` und `Am` sind gleichwertig). Tracks per Drag & Drop in Playlists ziehen, Reihenfolge per Drag & Drop oder ⌥↑/⌥↓, Dateien aus dem Finder ins Fenster ziehen.
-- Inkrementeller portabler Export (`SAPE_EXPORT/` mit Music/, Playlists/*.m3u8, Manifest). Beim Export werden die `→ MP3`-Tracks als MP3 320 kbps, 44.1 kHz geschrieben (abschaltbar). USB-Laufwerke erscheinen automatisch in der Seitenleiste.
+- Inkrementeller portabler Export (`SAPE_EXPORT/` mit Music/, Playlists/*.m3u8, Manifest). Beim Export werden `→ WAV`- und `→ MP3`-Tracks konvertiert (abschaltbar), mit hochwertigem Resampling und Dither auf 16 bit. USB-Laufwerke erscheinen automatisch in der Seitenleiste.
 - Löscht am Ziel nie fremde Dateien. Nach dem Export USB/DMG über macOS sicher auswerfen.
 
 ### Tastatur
