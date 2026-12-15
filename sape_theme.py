@@ -1,5 +1,7 @@
 """SAPE colours and Qt stylesheet: dark like a DJ booth, gold accent (same palette as the icon)."""
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtWidgets import QProxyStyle, QStyle
 
 C = dict(
     bg='#101217', panel='#171a20', surface='#1c2028', header='#15181e', line='#2b3039', line2='#3b4350',
@@ -20,8 +22,29 @@ def camelot_color(code):
     return QColor.fromHslF(((n - 1) * 30 % 360) / 360, 0.62, 0.58 if code.endswith('A') else 0.70)
 
 
+class Style(QProxyStyle):
+    """Fusion with check boxes that stay visible on the dark background (frame, gold when on)."""
+    CHECKS = (QStyle.PrimitiveElement.PE_IndicatorCheckBox, QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck)
+
+    def drawPrimitive(self, element, option, p, widget=None):
+        if element not in self.CHECKS: return super().drawPrimitive(element, option, p, widget)
+        on = bool(option.state & QStyle.StateFlag.State_On)
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        side = min(option.rect.width(), option.rect.height(), 16) - 2
+        r = QRectF(0, 0, side, side); r.moveCenter(QRectF(option.rect).center())
+        p.save(); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(C['gold'] if on else C['faint'] if enabled else C['line2']), 1.2))
+        p.setBrush(QColor(C['gold'] if on else '#181c24')); p.drawRoundedRect(r.adjusted(.5, .5, -.5, -.5), 3, 3)
+        if on:
+            path = QPainterPath(QPointF(r.left() + side * .24, r.top() + side * .52))
+            path.lineTo(r.left() + side * .43, r.top() + side * .7); path.lineTo(r.left() + side * .76, r.top() + side * .3)
+            p.setPen(QPen(QColor(C['gold_text']), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush); p.drawPath(path)
+        p.restore()
+
+
 def apply(app):
-    app.setStyle('Fusion')
+    app.setStyle(Style('Fusion'))
     p = QPalette()
     for role, key in ((QPalette.ColorRole.Window, 'bg'), (QPalette.ColorRole.Base, 'bg'),
                       (QPalette.ColorRole.AlternateBase, 'panel'), (QPalette.ColorRole.Button, 'surface'),
@@ -70,6 +93,7 @@ QToolButton::menu-indicator {{ image:none; width:0; }}
 QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{ background:#181c24; border:1px solid #3b4350; border-radius:6px; padding:5px 8px; selection-background-color:{c['gold_soft']}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color:{c['gold']}; }}
 QLineEdit#search {{ padding:7px 10px; }}
+QLineEdit#inline {{ padding:0 6px; border:1px solid {c['gold']}; border-radius:4px; background:#20242d; }}
 QComboBox QAbstractItemView {{ background:{c['surface']}; border:1px solid {c['line2']}; selection-background-color:{c['gold_soft']}; }}
 QCheckBox::indicator {{ width:15px; height:15px; }}
 QTableView {{ background:{c['bg']}; alternate-background-color:{c['band'][1]}; border:0; gridline-color:transparent; selection-background-color:{c['select']}; selection-color:{c['text']}; outline:0; }}

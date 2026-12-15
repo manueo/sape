@@ -52,6 +52,17 @@ class CoreTests(unittest.TestCase):
         with c.connect(new) as migrated:self.assertEqual(migrated.execute('SELECT COUNT(*) FROM tracks').fetchone()[0],2)
         self.assertFalse(migrate_library(new,self.dbfile))
         self.assertTrue(self.dbfile.exists())
+    @unittest.skipUnless(shutil.which('ffprobe'),'ffprobe fehlt')
+    def test_bitrate_migration_and_fill(self):
+        ids=c.import_paths(self.db,[self.src])['ids']
+        self.assertEqual(self.db.execute('SELECT bitrate FROM tracks WHERE id=?',(ids[0],)).fetchone()[0],1411200)
+        # a 0.4 library has no bitrate column: init adds it, the background fill probes the files
+        self.db.execute('ALTER TABLE tracks DROP COLUMN bitrate');self.db.commit()
+        c.init(self.dbfile);self.assertEqual(c.needs_bitrates(self.db),2)
+        self.assertEqual(c.fill_bitrates(self.db),{'probed':2});self.assertEqual(c.needs_bitrates(self.db),0)
+        t=c.decorate(self.db.execute(c.TRACK_LIST+' WHERE t.id=?',(ids[0],)).fetchone())
+        self.assertEqual(c.quality(t)[0],'WAV 16/44.1');self.assertEqual(c.compatibility(t),'ok')
+        self.assertIn('unverändert',c.compat_reason(t))
     def test_native_guard(self):
         with self.assertRaises(NativeExportUnavailable):MCX8000Exporter().export()
     def test_unknown_export_folder(self):

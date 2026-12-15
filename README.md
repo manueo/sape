@@ -6,7 +6,7 @@
 
 Denon no longer supports the MCX8000 in its current software. SAPE is a local-first replacement: a native Mac app (Qt) with a music library, Engine-Prime-style track analysis (tempo, beatgrid, key, loudness, waveform, cue), a preview player and an exporter for USB drives. No account, no cloud, no browser.
 
-> **Status: 0.4.0 / early development.** Library, analysis and the generic export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2 / Engine Library) is **not** written yet: it will be implemented from a real reference stick, not guessed.
+> **Status: 0.5.0 / early development.** Library, analysis and the generic export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2 / Engine Library) is **not** written yet: it will be implemented from a real reference stick, not guessed.
 
 [Deutsch](README.de.md)
 
@@ -50,10 +50,12 @@ Both launchers use the same library. A second start brings the running window to
 
 - Local SQLite library; originals stay where they are. SHA-256 detects identical files, missing files are listed.
 - Analysis runs automatically after import or from the *Analyse* menu; it can be cancelled and the app stays usable meanwhile.
-- Track table with BPM, Camelot key (coloured like the Camelot wheel), LUFS, energy, genre, tags and MCX compatibility. Sort, reorder columns, search across all fields (including `8A`).
+- Track table with BPM, Camelot key (coloured like the Camelot wheel), LUFS, energy, genre, tags, quality (e.g. `MP3 320 kbps`, `WAV 16/44.1`, `FLAC 24/96`), file size and an MCX column. Sort, reorder columns, show/hide them with a right click on the header, search across all fields (including `8A` or `flac`).
+- Set the energy right in the list by clicking the dots (click the same dot again for 0). Double-click genre or tags to edit them in place, with suggestions from the library. Double-click title or artist to play the track.
+- MCX column: `OK` = the MCX8000 plays the file as it is. `→ MP3` = a format that does not fit SAPE's rules (e.g. FLAC, not 44.1 kHz, mono). Conversion only happens on export, on the target; the original stays unchanged. The tooltip gives the reason.
 - Deck-style player: scrolling detail waveform with beatgrid and bar numbers (mouse wheel zooms 2–32 s, drag to scrub), overview waveform with phrase lines (click to jump), CUE button. A track loads at its cue point.
 - Nested and smart playlists (BPM, energy, genre, tags, key; `8A` and `Am` are equivalent). Drag tracks onto playlists, reorder by drag and drop or ⌥↑/⌥↓, drop files from Finder onto the window.
-- Incremental portable export (`SAPE_EXPORT/` with Music/, Playlists/*.m3u8, manifest), optional conversion to MP3 320 kbit/s 44.1 kHz. The MCX8000 does not play FLAC, so it is marked CONVERT. USB drives show up in the sidebar automatically.
+- Incremental portable export (`SAPE_EXPORT/` with Music/, Playlists/*.m3u8, manifest). On export, `→ MP3` tracks are written as MP3 320 kbps, 44.1 kHz (can be turned off). USB drives show up in the sidebar automatically.
 - Never deletes unrelated files on the target. Eject USB/DMG through macOS after exporting.
 
 ### Keyboard
@@ -61,7 +63,9 @@ Both launchers use the same library. A second start brings the running window to
 | Key | Action |
 | --- | --- |
 | Space | Play / pause |
-| Return / double-click | Load and play track |
+| Return / double-click on title or artist | Load and play track |
+| Double-click on genre or tags | Edit the field (Return saves, Esc cancels) |
+| Click on an energy dot | Set the energy |
 | ← / → | 8 beats back / forward |
 | 0–5 | Energy for the selection |
 | ⌥↑ / ⌥↓ | Move up / down in the playlist |

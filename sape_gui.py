@@ -7,7 +7,7 @@ from PySide6.QtCore import QFileSystemWatcher, QItemSelectionModel, QSettings, Q
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QAbstractItemDelegate, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -16,10 +16,10 @@ import sape_analysis as an
 import sape_core as c
 import sape_theme
 from sape_theme import C
-from sape_widgets import (COL, COLUMNS, TRACK_ROLE, DetailWave, KeyDelegate, NavTree, OverviewWave, TrackModel,
-                          TrackProxy, TrackTable, bpm_text, fmt_time)
+from sape_widgets import (COL, COLUMNS, INLINE, TRACK_ROLE, DetailWave, EnergyDelegate, InlineDelegate, KeyDelegate,
+                          NavTree, OverviewWave, TrackModel, TrackProxy, TrackTable, bpm_text, fmt_time, size_text, tag_list)
 
-VERSION = '0.4.0'
+VERSION = '0.5.0'
 AUDIO_FILTER = 'Audio (' + ' '.join('*' + e for e in sorted(c.EXTS)) + ')'
 VIEWS = [('all', '▤  Alle Tracks'), ('recent', '◷  Neu hinzugefügt'), ('unanalyzed', '⌁  Nicht analysiert'), ('missing', '⚠  Fehlende Dateien')]
 
@@ -27,9 +27,6 @@ VIEWS = [('all', '▤  Alle Tracks'), ('recent', '◷  Neu hinzugefügt'), ('una
 def resource(rel):
     base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
     return str(base / rel)
-
-def size_text(n):
-    return f'{n / 1073741824:.2f} GB' if n >= 1073741824 else f'{n / 1048576:.1f} MB'
 
 def long_time(sec):
     sec = int(sec or 0)
@@ -178,7 +175,7 @@ class ExportDialog(QDialog):
                 node.addChild(it); walk(p['id'], it)
         walk(None, self.tree.invisibleRootItem())
         self.tree.expandAll(); lay.addWidget(QLabel('Playlists')); lay.addWidget(self.tree, 1)
-        self.convert = QCheckBox('Nicht abspielbare Formate (z. B. FLAC) als MP3 320 kbit/s, 44,1 kHz exportieren')
+        self.convert = QCheckBox('Für den MCX8000 konvertieren („→ MP3“-Tracks als MP3 320 kbps, 44.1 kHz)')
         self.convert.setChecked(True); lay.addWidget(self.convert)
         self.plan = QLabel(); self.plan.setProperty('role', 'hint'); self.plan.setWordWrap(True); lay.addWidget(self.plan)
         bb = QDialogButtonBox(); self.go = bb.addButton('Synchronisieren', QDialogButtonBox.ButtonRole.AcceptRole); bb.addButton(QDialogButtonBox.StandardButton.Cancel)
@@ -205,7 +202,8 @@ class ExportDialog(QDialog):
         try: picks, tracks, missing, warnings = c.export_plan(self.db, ids, self.convert.isChecked())
         except ValueError as e: self.plan.setText(str(e)); self.go.setEnabled(False); return
         txt = f"{len(tracks)} Tracks · {len(picks)} Playlists · {size_text(sum(t['bytes'] for t in tracks.values()))} Originaldaten"
-        if warnings: txt += f" · {len(warnings)} Track(s) {'werden konvertiert' if self.convert.isChecked() else 'nicht MCX-geprüft, werden unverändert kopiert'}"
+        if warnings: txt += (f"\n{len(warnings)} Track(s) werden jetzt beim Export zu MP3 konvertiert, {len(tracks) - len(warnings)} unverändert kopiert. Die Originale bleiben, wie sie sind."
+                             if self.convert.isChecked() else f"\n{len(warnings)} Track(s) werden unverändert kopiert und laufen am MCX8000 eventuell nicht.")
         if missing: txt += '\nFehlende Dateien: ' + ', '.join(missing[:6])
         self.plan.setText(txt); self.go.setEnabled(bool(self.target.text().strip()) and not missing)
 
@@ -225,6 +223,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings(str(self.data_dir / 'settings.ini'), QSettings.Format.IniFormat)
         self.tracks, self.playlists, self.by_id, self.volumes = [], [], {}, []
         self.view, self.job, self.playing, self.wf, self.pending_seek = 'all', None, None, None, None
+        self.background, self.closed = None, False
         self.setWindowTitle('SAPE — Standalone Player Engine')
         self.setAcceptDrops(True)
         self.build_ui(); self.build_menus()
@@ -239,6 +238,17 @@ class MainWindow(QMainWindow):
             self.watch.directoryChanged.connect(lambda *_: QTimer.singleShot(800, self.refresh_devices))
         self.refresh(first=True)
         self.restore()
+        QTimer.singleShot(1500, self, self.fill_file_info)
+
+    def fill_file_info(self):
+        """Libraries from 0.4 have no bitrates yet: probe them quietly, without blocking import/analysis."""
+        if self.closed or self.background or not shutil.which('ffprobe') or not c.needs_bitrates(self.db): return
+        job = Job(self.dbpath, 'Dateiinfos ergänzen', c.fill_bitrates, None); self.background = job
+        job.progressed.connect(lambda d, n: not self.job and self.message(f'Dateiinfos (Qualität) ergänzen: {d} / {n}'))
+        def done(*_):
+            self.background = None; job.wait()
+            if not self.job: self.refresh(); self.message('Dateiinfos ergänzt.')
+        job.succeeded.connect(done); job.failed.connect(done); job.start()
 
     # ----- layout -----
     def build_ui(self):
@@ -270,7 +280,7 @@ class MainWindow(QMainWindow):
         note = QLabel('LOCAL FIRST · Keine Cloud'); note.setStyleSheet(f"color:{C['gold']}; font-size:10px; letter-spacing:1px; padding:6px 2px 0;"); sv.addWidget(note)
         split.addWidget(side)
 
-        main = QWidget(); mv = QVBoxLayout(main); mv.setContentsMargins(22, 18, 22, 0); mv.setSpacing(6)
+        main = QWidget(); mv = QVBoxLayout(main); mv.setContentsMargins(16, 18, 16, 0); mv.setSpacing(6)
         head = QHBoxLayout(); hv = QVBoxLayout(); hv.setSpacing(2)
         self.eyebrow = QLabel(objectName='eyebrow'); self.title = QLabel(objectName='viewTitle'); self.stats = QLabel(objectName='stats')
         hv.addWidget(self.eyebrow); hv.addWidget(self.title); hv.addWidget(self.stats); head.addLayout(hv, 1)
@@ -286,9 +296,15 @@ class MainWindow(QMainWindow):
         mv.addLayout(bar)
         self.model = TrackModel(); self.proxy = TrackProxy(); self.proxy.setSourceModel(self.model)
         self.table = TrackTable(); self.table.setModel(self.proxy); self.table.setItemDelegateForColumn(COL['key'], KeyDelegate(self.table))
+        self.energy_delegate = EnergyDelegate(self.table); self.energy_delegate.clicked.connect(lambda tid, n: self.set_energy(n, [tid]))
+        self.table.setItemDelegateForColumn(COL['energy'], self.energy_delegate)
+        inline = InlineDelegate(self.table, self.suggestions)
+        for key in INLINE: self.table.setItemDelegateForColumn(COL[key], inline)
+        self.model.edited.connect(self.inline_edit)
         hh = self.table.horizontalHeader()
         for i, (_, key, w) in enumerate(COLUMNS): hh.resizeSection(i, w)
-        hh.setSectionResizeMode(COL['title'], QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(COL['title'], QHeaderView.ResizeMode.Stretch); hh.setMinimumSectionSize(30)
+        hh.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu); hh.customContextMenuRequested.connect(self.column_menu)
         self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         hh.sortIndicatorChanged.connect(lambda *_: self.update_reorder())
         self.table.selectionModel().selectionChanged.connect(lambda *_: self.selection_changed())
@@ -298,7 +314,7 @@ class MainWindow(QMainWindow):
         self.table.reorderDropped.connect(self.reorder_drop); self.table.jumpRequested.connect(self.jump)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu); self.table.customContextMenuRequested.connect(self.table_menu)
         mv.addWidget(self.table, 1)
-        split.addWidget(main); split.setStretchFactor(1, 1); split.setSizes([240, 1000])
+        split.addWidget(main); split.setStretchFactor(1, 1); split.setSizes([222, 1100])
         outer.addWidget(split, 1)
 
         player = QFrame(objectName='player'); pv = QVBoxLayout(player); pv.setContentsMargins(16, 10, 16, 10); pv.setSpacing(8)
@@ -354,9 +370,7 @@ class MainWindow(QMainWindow):
         keep = set(self.table.selected_ids()) if not first else set()
         self.tracks = [c.decorate(r) for r in self.db.execute(c.TRACK_LIST + ' ORDER BY t.id DESC')]
         self.by_id = {t['id']: t for t in self.tracks}
-        self.playlists = []
-        for p in self.db.execute('SELECT * FROM playlists ORDER BY name COLLATE NOCASE,id'):
-            d = dict(p); d['track_ids'] = [t['id'] for t in c.playlist_tracks(self.db, p['id'])]; self.playlists.append(d)
+        self.load_playlists()
         self.volumes = c.volumes()
         if isinstance(self.view, int) and not self.playlist(self.view): self.view = 'all'
         self.build_nav(); self.show_view(keep)
@@ -364,6 +378,11 @@ class MainWindow(QMainWindow):
         self.pill.setText(' · '.join(['LOCAL', 'FFMPEG' if shutil.which('ffmpeg') else 'OHNE FFMPEG', 'ANALYSE' if ok else 'KEINE ANALYSE']))
         self.pill.setProperty('state', 'on' if ok else 'off'); self.pill.setToolTip(an.missing_reason() or 'Analyse bereit.')
         self.pill.style().unpolish(self.pill); self.pill.style().polish(self.pill)
+
+    def load_playlists(self):
+        self.playlists = []
+        for p in self.db.execute('SELECT * FROM playlists ORDER BY name COLLATE NOCASE,id'):
+            d = dict(p); d['track_ids'] = [t['id'] for t in c.playlist_tracks(self.db, p['id'])]; self.playlists.append(d)
 
     def refresh_devices(self):
         self.volumes = c.volumes(); self.build_nav()
@@ -393,8 +412,9 @@ class MainWindow(QMainWindow):
             it = QTreeWidgetItem(['   Noch keine Playlist']); it.setFlags(Qt.ItemFlag.NoItemFlags); self.nav.addTopLevelItem(it)
         header('GERÄTE')
         for v in self.volumes:
-            it = QTreeWidgetItem(['⏏  ' + v['name'], size_text(v['free'])]); it.setData(0, TRACK_ROLE, ('device', v['path'], False))
-            it.setToolTip(0, f"{v['path']} – klicken zum Exportieren"); self.nav.addTopLevelItem(it)
+            # free space like Finder (decimal GB), short so the sidebar keeps room for the names
+            it = QTreeWidgetItem(['⏏  ' + v['name'], f"{v['free'] / 1e9:.0f} GB"]); it.setData(0, TRACK_ROLE, ('device', v['path'], False))
+            it.setToolTip(0, f"{v['path']} · {size_text(v['free'])} frei – klicken zum Exportieren"); self.nav.addTopLevelItem(it)
         if not self.volumes:
             it = QTreeWidgetItem(['   Kein USB-Laufwerk']); it.setFlags(Qt.ItemFlag.NoItemFlags); self.nav.addTopLevelItem(it)
         self.nav.expandAll(); self.select_nav()
@@ -558,10 +578,34 @@ class MainWindow(QMainWindow):
         t = self.table.current_track()
         if t and TrackDialog(self, self.by_id[t['id']], self.db).exec(): self.refresh()
 
-    def set_energy(self, n):
-        ids = self.table.selected_ids()
+    def set_energy(self, n, ids=None):
+        ids = self.table.selected_ids() if ids is None else ids
         for i in ids: c.edit_track(self.db, i, {'energy': n})
-        if ids: self.refresh(); self.message(f'Energy {n} für {len(ids)} Track(s).')
+        if ids: self.track_changed(ids); self.message(f'Energy {n} für {len(ids)} Track(s).')
+
+    def inline_edit(self, tid, key, value):
+        if self.closed: return
+        try: c.edit_track(self.db, tid, {key: value})
+        except ValueError as e: self.message(str(e)); return
+        self.track_changed([tid]); self.message(f"{dict((k, l) for l, k, _ in COLUMNS)[key]} gespeichert: {value or '–'}")
+
+    def suggestions(self, key):
+        values = (tag_list(t.get('tags')) if key == 'tags' else [t.get(key) or ''] for t in self.tracks)
+        return sorted({v for vs in values for v in vs if v}, key=str.casefold)
+
+    def track_changed(self, ids):
+        """After edits of single fields: update rows in place instead of rebuilding the list."""
+        q = c.TRACK_LIST + f" WHERE t.id IN ({','.join('?' * len(ids))})"
+        fresh = [c.decorate(r) for r in self.db.execute(q, list(ids))]
+        for t in fresh: self.by_id[t['id']].clear(); self.by_id[t['id']].update(t)
+        self.model.update_tracks(fresh)
+        p = self.playlist(self.view) if isinstance(self.view, int) else None
+        if any(x['smart'] for x in self.playlists):
+            # smart playlists may gain or lose tracks through the edit
+            keep = set(self.table.selected_ids())
+            self.load_playlists(); self.build_nav()
+            if p and p['smart']: self.show_view(keep)
+        if self.playing and self.playing['id'] in ids: self.playing = self.by_id[self.playing['id']]
 
     def add_to_playlist(self, pid, ids):
         try: c.add_entries(self.db, pid, ids); self.db.commit()
@@ -744,12 +788,26 @@ class MainWindow(QMainWindow):
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         if paths: self.import_paths(paths)
 
+    def column_menu(self, pos):
+        hh = self.table.horizontalHeader(); m = QMenu(self)
+        m.addSection('Spalten anzeigen')
+        for i, (label, key, _) in enumerate(COLUMNS):
+            if key == 'title': continue
+            a = m.addAction(label); a.setCheckable(True); a.setChecked(not hh.isSectionHidden(i))
+            a.toggled.connect(lambda on, i=i: hh.setSectionHidden(i, not on))
+        m.exec(hh.mapToGlobal(pos))
+
     def restore(self):
         s = self.settings
         if s.value('win/geometry'): self.restoreGeometry(s.value('win/geometry'))
-        else: self.resize(1360, 860)
+        else:
+            screen = self.screen().availableGeometry() if self.screen() else None
+            w, h = (min(1560, int(screen.width() * .94)), min(960, int(screen.height() * .92))) if screen else (1360, 860)
+            self.resize(max(1100, w), max(700, h))
         if s.value('win/split'): self.split.restoreState(s.value('win/split'))
-        if s.value('win/header'): self.table.horizontalHeader().restoreState(s.value('win/header'))
+        # column layout only if it was saved with the same columns (new columns in an update)
+        if s.value('win/header') and s.value('win/columns') == ','.join(k for _, k, _ in COLUMNS):
+            self.table.horizontalHeader().restoreState(s.value('win/header'))
         self.detail.window = float(s.value('player/zoom', 8.0))
 
     def closeEvent(self, e):
@@ -757,10 +815,15 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, 'SAPE beenden', f'„{self.job.label}“ läuft noch. Abbrechen und beenden?') != QMessageBox.StandardButton.Yes:
                 e.ignore(); return
             self.job.stop.set(); self.job.wait(30000)
+        editor = self.table.findChild(QLineEdit, 'inline')
+        if editor:   # an open genre/tags edit is saved, not lost
+            self.table.commitData(editor); self.table.closeEditor(editor, QAbstractItemDelegate.EndEditHint.NoHint)
         s = self.settings
         s.setValue('win/geometry', self.saveGeometry()); s.setValue('win/split', self.split.saveState())
-        s.setValue('win/header', self.table.horizontalHeader().saveState()); s.setValue('player/zoom', self.detail.window)
-        self.player.stop(); self.db.close(); e.accept()
+        s.setValue('win/header', self.table.horizontalHeader().saveState()); s.setValue('win/columns', ','.join(k for _, k, _ in COLUMNS))
+        s.setValue('player/zoom', self.detail.window)
+        if self.background: self.background.stop.set(); self.background.wait(10000)
+        self.player.stop(); self.closed = True; self.db.close(); e.accept()
 
 
 def activate_running(name):

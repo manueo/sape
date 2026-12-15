@@ -37,6 +37,9 @@ def init(path):
           lufs REAL, peak_db REAL, first_sound REAL, cue REAL, duration REAL,
           overview BLOB, detail BLOB, detail_fps REAL);
         """)
+        # added in 0.5: NULL = not probed yet (filled in the background), 0 = unknown
+        if 'bitrate' not in {r[1] for r in db.execute('PRAGMA table_info(tracks)')}:
+            db.execute('ALTER TABLE tracks ADD COLUMN bitrate INTEGER')
 def sha(path):
     h=hashlib.sha256()
     with open(path,'rb') as f:
@@ -44,7 +47,7 @@ def sha(path):
     return h.hexdigest()
 def probe(path):
     result={'title':path.stem, 'artist':'','album':'','genre':'','bpm':None,'musical_key':'',
-            'duration':None,'codec':'','rate':None,'channels':None,'bits':None}
+            'duration':None,'codec':'','rate':None,'channels':None,'bits':None,'bitrate':0}
     if not shutil.which('ffprobe'): return result
     try:
         raw=subprocess.run(['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(path)],
@@ -60,6 +63,8 @@ def probe(path):
             except (ValueError,KeyError,TypeError): pass
         result.update(codec=stream.get('codec_name',''), rate=int(stream.get('sample_rate') or 0) or None,
                       channels=stream.get('channels'), bits=int(stream.get('bits_per_raw_sample') or stream.get('bits_per_sample') or 0) or None)
+        try: result['bitrate']=int(stream.get('bit_rate') or fmt.get('bit_rate') or 0)
+        except (TypeError,ValueError): pass
         try:
             v=float(fmt.get('duration',stream.get('duration'))); result['duration']=v if math.isfinite(v) and v>=0 else None
         except (TypeError,ValueError): pass
@@ -74,6 +79,67 @@ def compatibility(t):
     if ext in ('.aac','.m4a') and t['codec']=='aac': return 'ok'
     if ext in ('.wav','.aif','.aiff') and t['codec'].startswith('pcm_') and t['bits'] in (16,24): return 'ok'
     return 'convert'
+
+LOSSLESS={'flac':'FLAC','alac':'ALAC','wavpack':'WV','ape':'APE'}
+LOSSY={'mp3':'MP3','aac':'AAC','vorbis':'OGG','opus':'OPUS','wmav2':'WMA'}
+
+def _khz(rate): return f'{rate/1000:g}'
+
+def format_name(t):
+    codec=(t.get('codec') or '').lower(); ext=Path(t['path']).suffix.lower()
+    if codec.startswith('pcm_'): return 'AIFF' if ext in ('.aif','.aiff') else 'WAV'
+    return LOSSLESS.get(codec) or LOSSY.get(codec) or (codec.upper() if codec else ext.lstrip('.').upper())
+
+def quality(t):
+    """(label, sort value in kbps, details) — e.g. 'MP3 320 kbps', 'WAV 16/44.1', 'FLAC 24/96'."""
+    codec=(t.get('codec') or '').lower(); name=format_name(t)
+    rate,bits,ch,br=t.get('rate'),t.get('bits'),t.get('channels'),t.get('bitrate')
+    lossless=codec.startswith('pcm_') or codec in LOSSLESS
+    if lossless:
+        label=f'{name} {bits}/{_khz(rate)}' if bits and rate else f'{name} {_khz(rate)} kHz' if rate else name
+        kbps=(rate or 0)*(bits or 16)*(ch or 2)/1000
+    else:
+        kbps=round(br/1000) if br else 0
+        label=f'{name} {kbps} kbps' if kbps else name
+    parts=[name+(' (verlustfrei)' if lossless else '')]
+    if kbps and not lossless: parts.append(f'{kbps} kbps')
+    if bits and lossless: parts.append(f'{bits} bit')
+    if rate: parts.append(f'{_khz(rate)} kHz')
+    if ch: parts.append({1:'Mono',2:'Stereo'}.get(ch,f'{ch} Kanäle'))
+    return label,kbps,' · '.join(parts)
+
+def compat_reason(t):
+    """Why a file can or cannot go to the MCX8000 as it is (tooltip of the MCX column)."""
+    if t.get('missing'): return 'Datei fehlt am gespeicherten Ort.'
+    c=compatibility(t)
+    if c=='ok': return 'Spielt der MCX8000 direkt. Beim Export wird die Datei unverändert kopiert.'
+    if c=='unknown': return 'Format unbekannt (FFmpeg fehlt oder Datei nicht lesbar). Wird beim Export unverändert kopiert.'
+    why=[]
+    name=format_name(t); ext=Path(t['path']).suffix.lower(); codec=(t.get('codec') or '').lower()
+    playable=(ext=='.mp3' and codec=='mp3') or (ext in ('.aac','.m4a') and codec=='aac') or (ext in ('.wav','.aif','.aiff') and codec.startswith('pcm_'))
+    if not playable: why.append(f'Format {name} spielt der MCX8000 nicht')
+    elif codec.startswith('pcm_') and t.get('bits') not in (16,24): why.append(f"{t.get('bits')} bit statt 16/24 bit")
+    if t.get('rate') and t['rate']!=44100: why.append(f"{_khz(t['rate'])} kHz statt 44.1 kHz")
+    if t.get('channels') and t['channels']!=2: why.append('Mono' if t['channels']==1 else f"{t['channels']} Kanäle")
+    return ('; '.join(why) or 'Nicht MCX-tauglich')+'.\nErst beim Export entsteht eine MP3 (320 kbps, 44.1 kHz) auf dem Ziel. Das Original bleibt unverändert.'
+
+def fill_bitrates(db,progress=None,stop=None):
+    """Probe tracks imported before bitrates were stored. Runs in the background, a few per second."""
+    from concurrent.futures import ThreadPoolExecutor
+    rows=[(r['id'],r['path']) for r in db.execute('SELECT id,path FROM tracks WHERE bitrate IS NULL') if Path(r['path']).is_file()]
+    done=0
+    with ThreadPoolExecutor(4) as pool:
+        for start in range(0,len(rows),32):
+            if stop is not None and stop.is_set(): break
+            chunk=rows[start:start+32]
+            for (tid,_),meta in zip(chunk,pool.map(lambda r:probe(Path(r[1])),chunk)):
+                db.execute('UPDATE tracks SET bitrate=? WHERE id=?',(meta['bitrate'] or 0,tid))
+            db.commit(); done+=len(chunk)
+            if progress: progress(done,len(rows))
+    return {'probed':done}
+
+def needs_bitrates(db):
+    return db.execute('SELECT count(*) FROM tracks WHERE bitrate IS NULL').fetchone()[0]
 
 TRACK_LIST='''SELECT t.*, a.lufs, a.bpm_confidence, a.key_confidence, a.version AS analysis_version,
   a.fingerprint AS analysis_fingerprint FROM tracks t LEFT JOIN analysis a ON a.track_id=t.id'''
@@ -118,8 +184,8 @@ def import_paths(db,paths,progress=None,stop=None):
                 tid=duplicate[0]['id']; db.execute('UPDATE tracks SET path=?,mtime_ns=?,bytes=? WHERE id=?',(str(p),st.st_mtime_ns,st.st_size,tid)); db.commit(); report['updated']+=1; report['ids'].append(tid); continue
             meta=probe(p)
             if old:
-                db.execute('UPDATE tracks SET fingerprint=?,bytes=?,mtime_ns=?,codec=?,rate=?,channels=?,bits=?,duration=? WHERE id=?',
-                           (fp,st.st_size,st.st_mtime_ns,meta['codec'],meta['rate'],meta['channels'],meta['bits'],meta['duration'],old['id']))
+                db.execute('UPDATE tracks SET fingerprint=?,bytes=?,mtime_ns=?,codec=?,rate=?,channels=?,bits=?,bitrate=?,duration=? WHERE id=?',
+                           (fp,st.st_size,st.st_mtime_ns,meta['codec'],meta['rate'],meta['channels'],meta['bits'],meta['bitrate'],meta['duration'],old['id']))
                 report['updated']+=1; report['ids'].append(old['id'])
             else:
                 vals={**meta,'path':str(p),'fingerprint':fp,'bytes':st.st_size,'mtime_ns':st.st_mtime_ns,'added':now()}

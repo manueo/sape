@@ -1,14 +1,17 @@
 """Qt building blocks: track table (model, proxy, view), sidebar tree, waveforms."""
-import json, math
+import json, math, time
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import (QAbstractTableModel, QMimeData, QModelIndex, QPointF, QRectF, QSize,
                             QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QStyledItemDelegate, QTableView, QToolTip, QTreeWidget, QWidget
+from PySide6.QtCore import QStringListModel
+from PySide6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCompleter, QLineEdit, QStyle, QStyledItemDelegate,
+                               QTableView, QToolTip, QTreeWidget, QWidget)
 
 import sape_analysis as an
+import sape_core as core
 from sape_theme import C, camelot_color
 
 TRACK_MIME = 'application/x-sape-tracks'
@@ -16,11 +19,16 @@ SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 SEARCH_ROLE = Qt.ItemDataRole.UserRole + 2
 TRACK_ROLE = Qt.ItemDataRole.UserRole
 
-COLUMNS = [('#', 'pos', 44), ('Titel', 'title', 260), ('Künstler', 'artist', 190), ('BPM', 'bpm', 70),
-           ('Key', 'key', 92), ('LUFS', 'lufs', 60), ('Energy', 'energy', 80), ('Genre', 'genre', 110),
-           ('Tags', 'tags', 120), ('Zeit', 'duration', 58), ('MCX', 'compat', 96)]
+COLUMNS = [('#', 'pos', 36), ('Titel', 'title', 240), ('Künstler', 'artist', 150), ('BPM', 'bpm', 62),
+           ('Key', 'key', 78), ('LUFS', 'lufs', 50), ('Energy', 'energy', 84), ('Genre', 'genre', 92),
+           ('Tags', 'tags', 100), ('Zeit', 'duration', 50), ('Qualität', 'quality', 100), ('Größe', 'bytes', 76),
+           ('MCX', 'compat', 66)]
 COL = {key: i for i, (_, key, _) in enumerate(COLUMNS)}
-COMPAT = {'ok': ('READY', 'green'), 'convert': ('CONVERT', 'warn'), 'unknown': ('CHECK', 'muted'), 'missing': ('MISSING', 'danger')}
+INLINE = ('genre', 'tags')              # edited in place with a double click
+PLAY_ON_DOUBLE_CLICK = ('title', 'artist')
+# MCX column: what happens to the file on export. Conversion only ever happens there, on the target.
+COMPAT = {'ok': ('OK', 'green'), 'convert': ('→ MP3', 'warn'), 'unknown': ('?', 'muted'), 'missing': ('fehlt', 'danger')}
+ENERGY_DOT, ENERGY_STEP, ENERGY_PAD = 10, 14, 6
 LAST = 1e12  # sorts empty values to the end
 
 
@@ -29,6 +37,17 @@ def fmt_time(sec, ms=False):
     sec = max(0.0, sec)
     m, s = divmod(sec, 60)
     return f'{int(m)}:{s:06.3f}' if ms else f'{int(m)}:{int(s):02d}'
+
+def size_text(n):
+    if not n: return '—'
+    return f'{n / 1073741824:.2f} GB' if n >= 1073741824 else f'{n / 1048576:.1f} MB'
+
+def tag_list(text):
+    out = []
+    for x in str(text or '').split(','):
+        x = ' '.join(x.split())
+        if x and x.casefold() not in (y.casefold() for y in out): out.append(x)
+    return out
 
 def bpm_text(b):
     return '—' if b is None else f'{b:.2f}'
@@ -42,18 +61,33 @@ def unsure_key(t): return t.get('analysis') == 'ok' and t.get('key_confidence') 
 
 
 class TrackModel(QAbstractTableModel):
+    edited = Signal(int, str, str)          # track id, field, new value (inline edits)
+
     def __init__(self):
         super().__init__()
         self.rows = []
         self.italic = QFont(); self.italic.setItalic(True)
 
+    @staticmethod
+    def prepare(t, pos):
+        t['_pos'] = pos
+        t['_quality'] = core.quality(t)
+        t['_search'] = ' '.join(str(t.get(k) or '') for k in ('title', 'artist', 'album', 'genre', 'tags', 'musical_key', 'camelot', 'bpm', 'path')).casefold() + ' ' + t['_quality'][0].casefold()
+
     def set_rows(self, rows):
         self.beginResetModel()
         self.rows = rows
-        for i, t in enumerate(rows):
-            t['_pos'] = i + 1
-            t['_search'] = ' '.join(str(t.get(k) or '') for k in ('title', 'artist', 'album', 'genre', 'tags', 'musical_key', 'camelot', 'bpm', 'path')).casefold()
+        for i, t in enumerate(rows): self.prepare(t, i + 1)
         self.endResetModel()
+
+    def update_tracks(self, tracks):
+        """Replace changed tracks in place: keeps scroll position, selection and editor state."""
+        index = {t['id']: i for i, t in enumerate(self.rows)}
+        for t in tracks:
+            i = index.get(t['id'])
+            if i is None: continue
+            t = dict(t); self.prepare(t, self.rows[i]['_pos']); self.rows[i] = t
+            self.dataChanged.emit(self.index(i, 0), self.index(i, len(COLUMNS) - 1))
 
     def rowCount(self, parent=QModelIndex()): return 0 if parent.isValid() else len(self.rows)
     def columnCount(self, parent=QModelIndex()): return 0 if parent.isValid() else len(COLUMNS)
@@ -62,12 +96,26 @@ class TrackModel(QAbstractTableModel):
         if orientation == Qt.Orientation.Horizontal:
             if role == Qt.ItemDataRole.DisplayRole: return COLUMNS[section][0].upper()
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'lufs': return 'Integrierte Lautheit (EBU R128)'
-            if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'compat': return 'Abspielbar am MCX8000 (READY) oder Konvertierung nötig'
+            if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'compat':
+                return 'Was beim Export für den MCX8000 passiert:\nOK = wird unverändert kopiert\n→ MP3 = wird erst beim Export als MP3 320 kbps auf das Ziel konvertiert (Original bleibt)'
+            if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] in INLINE: return 'Doppelklick zum Bearbeiten'
+            if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'energy': return 'Klick auf einen Kreis setzt die Energy (nochmal klicken: 0)'
         return None
 
     def flags(self, index):
         f = super().flags(index)
-        return f | Qt.ItemFlag.ItemIsDragEnabled if index.isValid() else f
+        if not index.isValid(): return f
+        f |= Qt.ItemFlag.ItemIsDragEnabled
+        if COLUMNS[index.column()][1] in INLINE: f |= Qt.ItemFlag.ItemIsEditable
+        return f
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        key = COLUMNS[index.column()][1]
+        if role != Qt.ItemDataRole.EditRole or key not in INLINE: return False
+        t = self.rows[index.row()]
+        value = ', '.join(tag_list(value)) if key == 'tags' else ' '.join(str(value or '').split())
+        if value != (t.get(key) or ''): self.edited.emit(t['id'], key, value)
+        return True
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid(): return None
@@ -75,30 +123,35 @@ class TrackModel(QAbstractTableModel):
         key = COLUMNS[index.column()][1]
         if role == TRACK_ROLE: return t
         if role == SEARCH_ROLE: return t['_search']
+        if role == Qt.ItemDataRole.EditRole and key in INLINE: return t.get(key) or ''
         if role == Qt.ItemDataRole.DisplayRole:
             if key == 'pos': return str(t['_pos'])
             if key == 'bpm': return bpm_text(t['bpm'])
             if key == 'key': return t['musical_key'] or '—'
             if key == 'lufs': return '—' if t.get('lufs') is None else f"{t['lufs']:.1f}"
-            if key == 'energy': return '●' * t['energy'] + '○' * (5 - t['energy'])
+            if key == 'energy': return ''                       # painted by EnergyDelegate
             if key == 'duration': return fmt_time(t['duration'])
+            if key == 'quality': return t['_quality'][0]
+            if key == 'bytes': return size_text(t.get('bytes'))
             if key == 'compat': return COMPAT['missing' if t['missing'] else t['compatibility']][0]
             if key == 'artist': return (t.get('artist') or '').replace(';', ', ')   # multi-artist tags
             return t.get(key) or ''
         if role == SORT_ROLE:
             if key == 'pos': return t['_pos']
             if key == 'key': return camelot_sort(t.get('camelot'))
-            if key in ('bpm', 'lufs', 'duration'): return LAST if t.get(key) is None else float(t[key])
+            if key in ('bpm', 'lufs', 'duration', 'bytes'): return LAST if t.get(key) is None else float(t[key])
+            if key == 'quality': return float(t['_quality'][1])
             if key == 'energy': return t['energy']
             if key == 'compat': return 'missing' if t['missing'] else t['compatibility']
             v = str(t.get(key) or '').casefold()
             return v or '￿'
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            if key in ('pos', 'bpm', 'lufs', 'duration'): return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if key in ('pos', 'bpm', 'lufs', 'duration', 'bytes'): return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.ForegroundRole:
             if key == 'pos': return QColor(C['faint'])
-            if key == 'artist': return QColor(C['muted'])
+            if key in ('artist', 'bytes'): return QColor(C['muted'])
+            if key == 'quality': return QColor(C['text'] if t['_quality'][1] >= 256 else C['muted'])
             if key == 'energy': return QColor(C['gold'])
             if key == 'compat': return QColor(C[COMPAT['missing' if t['missing'] else t['compatibility']][1]])
             if key == 'bpm' and t.get('analysis') == 'stale': return QColor(C['warn'])
@@ -109,7 +162,10 @@ class TrackModel(QAbstractTableModel):
                 f = QFont(); f.setWeight(QFont.Weight.DemiBold); return f
             if (key == 'bpm' and unsure_bpm(t)) or (key == 'key' and unsure_key(t)): return self.italic
         if role == Qt.ItemDataRole.ToolTipRole:
-            if key in ('title', 'artist'): return t['path']
+            if key in ('title', 'artist'): return t['path'] + '\nDoppelklick spielt den Track'
+            if key == 'quality': return t['_quality'][2]
+            if key == 'bytes' and t.get('bytes'): return f"{t['bytes']:,} Bytes".replace(',', '.')
+            if key == 'compat': return core.compat_reason(t)
             if key == 'bpm' and t.get('analysis') == 'stale': return 'Datei oder Analyseverfahren geändert: neu analysieren.'
             if key == 'bpm' and unsure_bpm(t): return 'Unsicheres Grid: Tempo schwankt (live gespielt?) oder kaum Rhythmus.'
             if key == 'key' and unsure_key(t): return 'Unsichere Tonart: Dur/Moll oder Quinte liegen nah beieinander.'
@@ -167,6 +223,85 @@ class KeyDelegate(QStyledItemDelegate):
         p.restore()
 
 
+class EnergyDelegate(QStyledItemDelegate):
+    """Five dots; a click sets the energy right in the list (click the current value again for 0)."""
+    clicked = Signal(int, int)               # track id, energy
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view; self.last = (None, 0, 0.0)
+
+    @staticmethod
+    def hit(rect, x):
+        n = int((x - rect.left() - ENERGY_PAD + (ENERGY_STEP - ENERGY_DOT) / 2) // ENERGY_STEP) + 1
+        return n if 1 <= n <= 5 and x <= rect.left() + ENERGY_PAD + 5 * ENERGY_STEP else 0
+
+    def paint(self, p, option, index):
+        t = index.data(TRACK_ROLE)
+        self.initStyleOption(option, index); option.text = ''
+        style = option.widget.style() if option.widget else QApplication.style()
+        style.drawControl(style.ControlElement.CE_ItemViewItem, option, p, option.widget)
+        hover = 0
+        if option.state & QStyle.StateFlag.State_MouseOver:
+            hover = self.hit(option.rect, self.view.viewport().mapFromGlobal(QCursor.pos()).x())
+        p.save(); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        gold, y = QColor(C['gold']), option.rect.center().y() - ENERGY_DOT / 2
+        for i in range(1, 6):
+            r = QRectF(option.rect.left() + ENERGY_PAD + (i - 1) * ENERGY_STEP, y, ENERGY_DOT, ENERGY_DOT)
+            if hover:
+                fill = QColor(gold) if i <= hover else None
+                if fill and i > t['energy']: fill.setAlpha(120)
+            else: fill = gold if i <= t['energy'] else None
+            p.setPen(QPen(gold if fill or hover >= i else QColor(C['faint']), 1.2))
+            p.setBrush(fill if fill else Qt.BrushStyle.NoBrush)
+            p.drawEllipse(r.adjusted(0.6, 0.6, -0.6, -0.6))
+        p.restore()
+
+    def editorEvent(self, event, model, option, index):
+        kind = event.type()
+        if kind not in (event.Type.MouseButtonPress, event.Type.MouseButtonRelease, event.Type.MouseButtonDblClick): return False
+        if event.button() != Qt.MouseButton.LeftButton: return False
+        n = self.hit(option.rect, event.position().x())
+        if not n: return False
+        if kind == event.Type.MouseButtonRelease:
+            t = index.data(TRACK_ROLE); now = time.monotonic()
+            tid, prev, at = self.last
+            # a quick second click (double click) on the same dot must not undo the first one
+            repeat = tid == t['id'] and prev == n and now - at < QApplication.doubleClickInterval() / 1000
+            value = n if repeat or n != t['energy'] else 0
+            self.last = (t['id'], value, now)
+            if value != t['energy']: self.clicked.emit(t['id'], value)
+        return True                           # dots never select the row or start playback
+
+
+class InlineDelegate(QStyledItemDelegate):
+    """Line editor for genre and tags with suggestions from the library."""
+    def __init__(self, view, suggestions):
+        super().__init__(view)
+        self.suggestions = suggestions        # callable(key) -> list of strings
+
+    def createEditor(self, parent, option, index):
+        key = COLUMNS[index.column()][1]
+        e = QLineEdit(parent); e.setObjectName('inline'); e.setFrame(False)
+        comp = (TagCompleter if key == 'tags' else QCompleter)(QStringListModel(self.suggestions(key)), e)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive); comp.setFilterMode(Qt.MatchFlag.MatchStartsWith)
+        e.setCompleter(comp)
+        e.setPlaceholderText('Tags, mit Komma getrennt' if key == 'tags' else 'Genre')
+        return e
+
+    def updateEditorGeometry(self, editor, option, index):
+        editor.setGeometry(option.rect.adjusted(2, 4, -2, -4))
+
+
+class TagCompleter(QCompleter):
+    """Completes the tag after the last comma, keeps the ones before."""
+    def splitPath(self, path): return [path.split(',')[-1].strip()]
+
+    def pathFromIndex(self, index):
+        done = self.widget().text().split(',')[:-1]
+        return ', '.join([x.strip() for x in done if x.strip()] + [super().pathFromIndex(index)])
+
+
 class TrackTable(QTableView):
     """Track list. Emits intents; the window decides what happens."""
     playRequested = Signal()
@@ -190,11 +325,27 @@ class TrackTable(QTableView):
         self.setSortingEnabled(True)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # double click edits genre/tags (model flags), plays on title/artist, does nothing elsewhere
+        self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
+        self.setMouseTracking(True)
         self.verticalHeader().hide(); self.verticalHeader().setDefaultSectionSize(34)
         self.horizontalHeader().setHighlightSections(False); self.horizontalHeader().setSectionsMovable(True)
         self.horizontalHeader().setStretchLastSection(False)
-        self.doubleClicked.connect(lambda *_: self.playRequested.emit())
+        self.doubleClicked.connect(lambda i: COLUMNS[i.column()][1] in PLAY_ON_DOUBLE_CLICK and self.playRequested.emit())
+        self._hover = None
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        # energy dots preview the value under the mouse: repaint while moving inside the cell
+        i = self.indexAt(e.position().toPoint())
+        i = i if i.isValid() and COLUMNS[i.column()][1] == 'energy' else None
+        for x in (self._hover, i):
+            if x is not None: self.viewport().update(self.visualRect(x))
+        self._hover = i
+
+    def leaveEvent(self, e):
+        if self._hover is not None: self.viewport().update(self.visualRect(self._hover)); self._hover = None
+        super().leaveEvent(e)
 
     def keyPressEvent(self, e):
         k, mod = e.key(), e.modifiers()

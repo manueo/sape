@@ -134,6 +134,69 @@ class Gui(unittest.TestCase):
         self.assertEqual(len(self.rows()), 2)
         self.assertTrue((music / 'track1.wav').exists())
 
+    @unittest.skipUnless(an.np is not None, 'numpy fehlt')
+    def test_table_interactions(self):
+        import synth
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLineEdit
+        from sape_widgets import COL, ENERGY_PAD, ENERGY_STEP
+        music = self.root / 'music'; music.mkdir()
+        for i in range(2): write_wav(music / f't{i}.wav', synth.track(120, bars=4, seed=i))
+        c.import_paths(self.w.db, [music]); self.w.refresh()
+        self.w.audio.setMuted(True); self.w.resize(1470, 920); self.w.show(); self.app.processEvents()
+        tv, vp = self.w.table, self.w.table.viewport()
+        def cell(tid, key):
+            r = next(r for r, t in enumerate(self.rows()) if t['id'] == tid)
+            return tv.visualRect(self.w.proxy.index(r, COL[key]))
+        a, b = (t['id'] for t in self.rows())
+        def dclick(pos):   # a real double click starts with a normal click
+            QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+            QTest.mouseDClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+
+        # quality and size are shown in the list
+        t = self.w.by_id[a]
+        idx = self.w.proxy.index(0, COL['quality'])
+        self.assertEqual(idx.data(), 'WAV 16/22.05')
+        self.assertTrue(self.w.proxy.index(0, COL['bytes']).data().endswith('MB'))
+        self.assertEqual(self.w.proxy.index(0, COL['compat']).data(), '→ MP3')   # 22.05 kHz: converted on export only
+
+        # a click on the third dot sets energy 3 without selecting the row; clicking it again later clears it
+        tv.clearSelection()
+        dot = lambda n: QPoint(cell(a, 'energy').left() + ENERGY_PAD + (n - 1) * ENERGY_STEP + 5, cell(a, 'energy').center().y())
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dot(3))
+        self.assertEqual(self.w.by_id[a]['energy'], 3)
+        self.assertEqual(tv.selected_ids(), [])
+        self.w.energy_delegate.last = (None, 0, 0.0)        # as if the double-click interval had passed
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dot(3))
+        self.assertEqual(self.w.by_id[a]['energy'], 0)
+
+        # double click: BPM does nothing, title plays
+        dclick(cell(b, 'bpm').center())
+        self.assertIsNone(self.w.playing)
+        dclick(cell(b, 'title').center())
+        self.assertEqual(self.w.playing['id'], b)
+
+        # double click on genre edits in place
+        dclick(cell(a, 'genre').center())
+        editor = tv.findChild(QLineEdit, 'inline')
+        self.assertIsNotNone(editor)
+        editor.setText('Deep House'); QTest.keyClick(editor, Qt.Key.Key_Return); self.app.processEvents()
+        self.assertEqual(self.w.by_id[a]['genre'], 'Deep House')
+        self.assertIn('Deep House', self.w.suggestions('genre'))
+        # tags are normalised: trimmed, no duplicates
+        r = next(r for r, t in enumerate(self.rows()) if t['id'] == b)
+        self.w.proxy.setData(self.w.proxy.index(r, COL['tags']), ' peak,  Warmup ,peak,')
+        self.assertEqual(self.w.by_id[b]['tags'], 'peak, Warmup')
+        self.assertEqual(self.w.suggestions('tags'), ['peak', 'Warmup'])
+
+    def test_quality_labels(self):
+        q = lambda **t: c.quality({'path': 'x' + t.pop('ext'), **t})[0]
+        self.assertEqual(q(ext='.mp3', codec='mp3', rate=44100, channels=2, bitrate=320000), 'MP3 320 kbps')
+        self.assertEqual(q(ext='.flac', codec='flac', rate=96000, bits=24, channels=2, bitrate=0), 'FLAC 24/96')
+        self.assertEqual(q(ext='.aiff', codec='pcm_s16be', rate=44100, bits=16, channels=2), 'AIFF 16/44.1')
+        self.assertEqual(q(ext='.m4a', codec='aac', rate=44100, channels=2, bitrate=None), 'AAC')
+
     def test_instance_name_is_per_library(self):
         import app
         self.assertEqual(app.server_name(Path('/a')), app.server_name(Path('/a')))
