@@ -4,7 +4,7 @@ import argparse, contextlib, fcntl, hashlib, os, sqlite3, sys
 from pathlib import Path
 import sape_core as c
 
-VERSION = '0.5.1'
+VERSION = '0.5.2'
 DEFAULT_DATA = Path.home() / ('Library/Application Support/SAPE' if sys.platform == 'darwin' else '.local/share/SAPE')
 LEGACY_DATA = Path.home() / ('Library/Application Support/CRATE' if sys.platform == 'darwin' else '.local/share/CRATE')
 if sys.platform == 'darwin':

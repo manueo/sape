@@ -64,24 +64,32 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(c.quality(t)[0],'WAV 16/44.1');self.assertEqual(c.compatibility(t),'ok')
         self.assertIn('unverändert',c.compat_reason(t))
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg fehlt')
-    def test_export_converts_lossless_to_wav(self):
-        import subprocess
+    def test_export_writes_plain_wav(self):
+        import subprocess, struct
         src=self.root/'conv';src.mkdir()
         def make(name,*args): subprocess.run(['ffmpeg','-v','error','-y','-i',str(self.src/'one.wav'),*args,str(src/name)],check=True)
         make('mono48.flac','-ar','48000','-ac','1')
         make('hires.flac','-ar','96000','-c:a','flac','-sample_fmt','s32','-bits_per_raw_sample','24')
         make('lossy48.mp3','-ar','48000','-c:a','libmp3lame','-b:a','192k')
+        make('cd.flac','-metadata','title=CD')
         ids=c.import_paths(self.db,[src])['ids'];pid=self.playlist(ids)
         tracks={Path(t['path']).name:t for t in (c.decorate(r) for r in self.db.execute(c.TRACK_LIST))}
-        self.assertEqual({n:c.conversion(t)['label'] for n,t in tracks.items()},
-                         {'mono48.flac':'WAV 16/44.1','hires.flac':'WAV 24/44.1','lossy48.mp3':'MP3 320 kbps'})
-        _,plan,_,_=c.export_plan(self.db,[pid],True);self.assertEqual(c.conversion_counts(plan),{'wav':2,'mp3':1,'copy':0})
-        r=c.portable_export(self.db,self.dst,[pid],convert=True);self.assertEqual(r['converted'],3)
-        out={p.suffix+'/'+str(c.probe(p)['bits']):c.probe(p) for p in (self.dst/'SAPE_EXPORT'/'Music').iterdir()}
-        self.assertEqual(sorted(out),['.mp3/None','.wav/16','.wav/24'])
-        for m in out.values():self.assertEqual((m['rate'],m['channels']),(44100,2))
+        self.assertTrue(all(c.conversion(t)['label']=='WAV 16/44.1' for t in tracks.values()))
+        _,plan,_,_=c.export_plan(self.db,[pid],True);self.assertEqual(c.conversion_counts(plan),{'wav':4,'copy':0})
+        r=c.portable_export(self.db,self.dst,[pid],convert=True);self.assertEqual(r['converted'],4)
+        music=self.dst/'SAPE_EXPORT'/'Music';outs=sorted(music.iterdir())
+        self.assertEqual([p.suffix for p in outs],['.wav']*4)
+        for p in outs:
+            # canonical WAV: RIFF/WAVE, 16-byte fmt with PCM tag 1, stereo, 44100 Hz, 16 bit, data right after
+            h=p.read_bytes()[:44]
+            self.assertEqual((h[:4],h[8:16],h[36:40]),(b'RIFF',b'WAVEfmt ',b'data'))
+            self.assertEqual(struct.unpack('<IHHIIHH',h[16:36]),(16,1,2,44100,44100*4,4,16))
+            self.assertEqual(struct.unpack('<I',h[40:44])[0],p.stat().st_size-44)
+        md5=lambda f:subprocess.run(['ffmpeg','-v','error','-i',str(f),'-map','0:a:0','-f','md5','-'],capture_output=True,text=True).stdout
+        cd=next(p for p in outs if '_441' in p.name and md5(p)==md5(src/'cd.flac'))   # 16/44.1 stays bit-identical
+        self.assertTrue(cd.is_file())
         self.assertTrue(all(p.is_file() for p in src.iterdir()))   # originals untouched
-        self.assertEqual(c.portable_export(self.db,self.dst,[pid],convert=True)['skipped'],3)
+        self.assertEqual(c.portable_export(self.db,self.dst,[pid],convert=True)['skipped'],4)
     def test_native_guard(self):
         with self.assertRaises(NativeExportUnavailable):MCX8000Exporter().export()
     def test_unknown_export_folder(self):

@@ -98,8 +98,8 @@ class TrackModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'lufs': return 'Integrierte Lautheit (EBU R128)'
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'compat':
                 return ('Was beim Export für den MCX8000 passiert (das Original bleibt immer unverändert):\n'
-                        'OK = wird unverändert kopiert\n→ WAV = verlustfreie Quelle, wird als WAV 44.1 kHz geschrieben\n'
-                        '→ MP3 = verlustbehaftete Quelle (z. B. OGG), wird als MP3 320 kbps geschrieben')
+                        'OK = spielt der MCX8000 direkt, wird unverändert kopiert\n'
+                        '→ WAV = wird als einfache WAV geschrieben: 16 bit, 44.1 kHz, Stereo')
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] in INLINE: return 'Doppelklick zum Bearbeiten'
             if role == Qt.ItemDataRole.ToolTipRole and COLUMNS[section][1] == 'energy': return 'Klick auf einen Kreis setzt die Energy (nochmal klicken: 0)'
         return None
@@ -136,7 +136,6 @@ class TrackModel(QAbstractTableModel):
             if key == 'quality': return t['_quality'][0]
             if key == 'bytes': return size_text(t.get('bytes'))
             if key == 'compat':
-                if not t['missing'] and t['compatibility'] == 'convert': return '→ ' + core.conversion(t)['kind'].upper()
                 return COMPAT['missing' if t['missing'] else t['compatibility']][0]
             if key == 'artist': return (t.get('artist') or '').replace(';', ', ')   # multi-artist tags
             return t.get(key) or ''
