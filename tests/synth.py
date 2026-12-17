@@ -24,8 +24,14 @@ def _note(freq, n, sr, partials=6):
     env = np.minimum(1, t / 0.01) * np.minimum(1, (n / sr - t) / 0.02)
     return env * sum(np.sin(2 * np.pi * k * freq * t) / k for k in range(1, partials + 1) if k * freq < sr / 2)
 
-def track(bpm=124.0, bars=32, offset=0.25, progression=('Am', 'Dm', 'E', 'Am'), sr=22050, hats=0.6, seed=1):
-    """Silence until `offset`, then bar 1. Drums from bar 1, harmony from bar 9 (a section change)."""
+def _rumble(sr):
+    t = np.arange(int(0.2 * sr)) / sr
+    return np.sin(2 * np.pi * 45 * t) * np.exp(-t / 0.08) * np.minimum(1, t / 0.01)
+
+def track(bpm=124.0, bars=32, offset=0.25, progression=('Am', 'Dm', 'E', 'Am'), sr=22050, hats=0.6, seed=1,
+          rumble=0.0):
+    """Silence until `offset`, then bar 1. Drums from bar 1, harmony from bar 9 (a section change).
+    `rumble`: a sub-bass swell a sixteenth before every kick, as in much techno."""
     rng = np.random.default_rng(seed)
     p = 60 / bpm
     y = np.zeros(int((offset + bars * 4 * p + 0.5) * sr))
@@ -37,6 +43,7 @@ def track(bpm=124.0, bars=32, offset=0.25, progression=('Am', 'Dm', 'E', 'Am'), 
         t = offset + b * p
         add(0.8 * kick, t)
         if hats: add(hats * _hat(sr, rng), t + p / 2)
+        if rumble and t - p / 4 >= 0: add(rumble * _rumble(sr), t - p / 4)
     for bar in range(8, bars):
         chord = CHORDS[progression[bar % len(progression)]]
         t = offset + bar * 4 * p

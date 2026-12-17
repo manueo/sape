@@ -36,10 +36,21 @@ def init(path):
           bpm REAL, bpm_confidence REAL, grid_start REAL, key_index INTEGER, key_confidence REAL,
           lufs REAL, peak_db REAL, first_sound REAL, cue REAL, duration REAL,
           overview BLOB, detail BLOB, detail_fps REAL);
+        CREATE TABLE IF NOT EXISTS hot_cues(
+          track_id INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
+          slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 8), position REAL NOT NULL,
+          PRIMARY KEY(track_id,slot));
+        CREATE TABLE IF NOT EXISTS loops(
+          track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+          start REAL NOT NULL, end REAL NOT NULL, beats INTEGER);
         """)
         # added in 0.5: NULL = not probed yet (filled in the background), 0 = unknown
-        if 'bitrate' not in {r[1] for r in db.execute('PRAGMA table_info(tracks)')}:
+        cols={r[1] for r in db.execute('PRAGMA table_info(tracks)')}
+        if 'bitrate' not in cols:
             db.execute('ALTER TABLE tracks ADD COLUMN bitrate INTEGER')
+        # added in 0.8: the main cue set by hand; NULL = the automatic cue from the analysis
+        if 'cue' not in cols:
+            db.execute('ALTER TABLE tracks ADD COLUMN cue REAL')
 def sha(path):
     h=hashlib.sha256()
     with open(path,'rb') as f:
@@ -72,15 +83,23 @@ def probe(path):
     return result
 
 # Formats the MCX8000 plays (Denon user guide / support FAQ): WAV and AIFF 16/24 bit, MP3 32–320 kbps,
-# AAC 64–320 kbps; always 44.1 kHz stereo, on FAT16/FAT32. Everything else is converted on export.
+# AAC 64–320 kbps; always 44.1 kHz stereo, on FAT16/FAT32.
+def playable(t):
+    """The MCX8000 can play the file as it is."""
+    if not t.get('codec') or not t.get('rate') or not t.get('channels'): return False
+    ext=Path(t['path']).suffix.lower(); codec=t['codec']
+    if t['rate']!=44100 or t['channels']!=2: return False
+    if ext=='.mp3' and codec=='mp3': return True
+    if ext in ('.aac','.m4a') and codec=='aac' and not (t.get('bitrate') and t['bitrate']<64000): return True
+    return ext in ('.wav','.aif','.aiff') and codec.startswith('pcm_') and t.get('bits') in (16,24)
+
+# Device tests 2026-12-16: the MCX8000 reads the analysis (waveform, beat grid, cue) of an MP3 from
+# .DDJMEMO/<name>.mmp, of a WAV from .DDJMEMO/<name>.mwv (mcx8000.memo_suffix). Which name it wants for
+# AIFF is unknown, so AIFF becomes WAV on export; the audio stays identical.
 def compatibility(t):
+    """'ok' = copied unchanged on export, 'convert' = converted on export (conversion()), 'unknown' = not probed."""
     if not t['codec'] or not t['rate'] or not t['channels']: return 'unknown'
-    ext=Path(t['path']).suffix.lower()
-    if t['rate']!=44100 or t['channels']!=2: return 'convert'
-    if ext=='.mp3' and t['codec']=='mp3': return 'ok'
-    if ext in ('.aac','.m4a') and t['codec']=='aac' and not (t.get('bitrate') and t['bitrate']<64000): return 'ok'
-    if ext in ('.wav','.aif','.aiff') and t['codec'].startswith('pcm_') and t['bits'] in (16,24): return 'ok'
-    return 'convert'
+    return 'ok' if playable(t) and Path(t['path']).suffix.lower() not in ('.aif','.aiff') else 'convert'
 
 LOSSLESS={'flac':'FLAC','alac':'ALAC','wavpack':'WV','ape':'APE'}
 LOSSY={'mp3':'MP3','aac':'AAC','vorbis':'OGG','opus':'OPUS','wmav2':'WMA'}
@@ -96,27 +115,59 @@ def is_lossless(t):
     codec=(t.get('codec') or '').lower()
     return codec.startswith('pcm_') or codec in LOSSLESS
 
-PLAIN_WAV={'kind':'wav','ext':'.wav','bits':16,'label':'WAV 16/44.1','codec':['-c:a','pcm_s16le']}
+# Lossless sources become the plainest WAV: 16 bit, 44.1 kHz, stereo, canonical 44-byte PCM header,
+# no extra chunks. 16/44.1 sources come out bit-identical.
+PLAIN_WAV={'kind':'wav','ext':'.wav','bits':16,'label':'WAV 16/44.1','bytes_per_second':176400,
+           'codec':['-c:a','pcm_s16le']}
+# Lossy sources become MP3 320 kbps CBR, 44.1 kHz, stereo: a WAV of them would only be bigger. FFmpeg
+# writes an Info header with the LAME encoder delay (576) and padding, so decoders see exactly the
+# samples of the source and the beat grid stays sample-exact. The encoder string is set to what
+# libmp3lame is, "LAME3.100" (FFmpeg would write "Lavc…"): the MP3s the MCX8000 showed at once carry
+# "LAME3.99r", and some decoders read the delay only after "LAME".
+PLAIN_MP3={'kind':'mp3','ext':'.mp3','label':'MP3 320 kbps','bytes_per_second':40000,
+           'codec':['-c:a','libmp3lame','-b:a','320k','-compression_level','2','-metadata:s:a:0','encoder=LAME3.100']}
 
 def conversion(t):
-    """What the export writes for the MCX8000: None = copy unchanged, else always the plainest WAV:
-    16 bit, 44.1 kHz, stereo, canonical 44-byte PCM header, no extra chunks. Nothing fancy, so the
-    player reads it for sure. 16/44.1 lossless sources come out bit-identical."""
-    return None if compatibility(t)!='convert' else PLAIN_WAV
+    """What the export writes for the MCX8000: None = copy unchanged, PLAIN_WAV for lossless sources
+    (FLAC, ALAC, AIFF, WAV in other formats), PLAIN_MP3 for lossy ones (OGG, Opus, WMA, MP3/AAC that
+    the MCX8000 does not play)."""
+    if compatibility(t)!='convert': return None
+    return PLAIN_WAV if is_lossless(t) else PLAIN_MP3
+
+def estimated_bytes(t,conv):
+    """Upper estimate of the converted file's size, for free space and the FAT32 limit."""
+    return int((t.get('duration') or 0)*conv['bytes_per_second'])+1024*1024
 
 @functools.lru_cache(maxsize=1)
 def _soxr():
     try: return 'enable-libsoxr' in subprocess.run(['ffmpeg','-hide_banner','-buildconf'],capture_output=True,text=True,timeout=10).stdout
     except (OSError,subprocess.SubprocessError): return False
 
+@functools.lru_cache(maxsize=1)
+def mp3_encoder():
+    """FFmpeg can write MP3 (needs libmp3lame)."""
+    try: return bool(re.search(r'^\s*A\S*\s+libmp3lame\b',subprocess.run(['ffmpeg','-hide_banner','-encoders'],capture_output=True,text=True,timeout=10).stdout,re.M))
+    except (OSError,subprocess.SubprocessError): return False
+
+MP3_MISSING='Diesem FFmpeg fehlt der MP3-Encoder (libmp3lame). Bitte ein FFmpeg mit libmp3lame installieren, z. B. über Homebrew.'
+
 def ffmpeg_args(src,dst,t,conv):
-    """FFmpeg command for one export WAV: 44.1 kHz stereo 16 bit, long resampling filter, dither when the
-    source has more than 16 bit or is lossy. No tags, no LIST/INFO chunk: the header is the canonical 44 bytes."""
+    """FFmpeg command for one export file, 44.1 kHz stereo, long resampling filter where the rate differs.
+    WAV: 16 bit, dither when the source has more than 16 bit or is resampled; no tags, no LIST/INFO chunk,
+    so the header is the canonical 44 bytes. MP3: 320 kbps CBR; title, artist, album and genre from SAPE."""
     resample='resampler=soxr:precision=28' if _soxr() else 'filter_size=64:phase_shift=10:cutoff=0.97'
-    exact=is_lossless(t) and t.get('rate')==44100 and (t.get('bits') or 16)<=16
-    af=[] if exact else ['-af',f'aresample=44100:{resample}:dither_method=triangular']
-    return ['ffmpeg','-v','error','-y','-i',str(src),'-map','0:a:0','-map_metadata','-1','-fflags','+bitexact',
-            '-flags:a','+bitexact',*af,'-ar','44100','-ac','2',*conv['codec'],'-f','wav',str(dst)]
+    if conv['kind']=='wav':
+        exact=is_lossless(t) and t.get('rate')==44100 and (t.get('bits') or 16)<=16
+        af=[] if exact else ['-af',f'aresample=44100:{resample}:dither_method=triangular']
+        return ['ffmpeg','-v','error','-y','-i',str(src),'-map','0:a:0','-map_metadata','-1','-fflags','+bitexact',
+                '-flags:a','+bitexact',*af,'-ar','44100','-ac','2',*conv['codec'],'-f','wav',str(dst)]
+    af=[] if t.get('rate')==44100 else ['-af',f'aresample=44100:{resample}']
+    tags=[]
+    for key in ('title','artist','album','genre'):
+        value=str(t.get(key) or '').replace('\x00','').strip()
+        if value: tags+=['-metadata',f'{key}={value}']
+    return ['ffmpeg','-v','error','-y','-i',str(src),'-map','0:a:0','-map_metadata','-1',*tags,
+            *af,'-ar','44100','-ac','2',*conv['codec'],'-write_id3v1','0','-f','mp3',str(dst)]
 
 def quality(t):
     """(label, sort value in kbps, details) — e.g. 'MP3 320 kbps', 'WAV 16/44.1', 'FLAC 24/96'."""
@@ -142,15 +193,21 @@ def compat_reason(t):
     c=compatibility(t)
     if c=='ok': return 'Spielt der MCX8000 direkt. Beim Export wird die Datei unverändert kopiert.'
     if c=='unknown': return 'Format unbekannt (FFmpeg fehlt oder Datei nicht lesbar). Wird beim Export unverändert kopiert.'
+    conv=conversion(t)
+    after=('.\nErst beim Export entsteht eine einfache WAV (16 bit, 44.1 kHz, Stereo) auf dem Ziel.' if conv['kind']=='wav' else
+           '.\nErst beim Export entsteht eine MP3 (320 kbps, 44.1 kHz, Stereo) auf dem Ziel. Aus verlustbehaftetem Audio würde eine WAV nur größer, nicht besser.')
+    after+=' Das Original bleibt unverändert.'
+    name=format_name(t)
+    if playable(t): return f'{name} spielt der MCX8000 zwar, ob er die Wellenform dazu fertig liest, ist aber ungetestet'+after
     why=[]
-    name=format_name(t); ext=Path(t['path']).suffix.lower(); codec=(t.get('codec') or '').lower()
-    playable=(ext=='.mp3' and codec=='mp3') or (ext in ('.aac','.m4a') and codec=='aac') or (ext in ('.wav','.aif','.aiff') and codec.startswith('pcm_'))
-    if not playable: why.append(f'Format {name} spielt der MCX8000 nicht')
+    ext=Path(t['path']).suffix.lower(); codec=(t.get('codec') or '').lower()
+    known=(ext=='.mp3' and codec=='mp3') or (ext in ('.aac','.m4a') and codec=='aac') or (ext in ('.wav','.aif','.aiff') and codec.startswith('pcm_'))
+    if not known: why.append(f'Format {name} spielt der MCX8000 nicht')
     elif codec.startswith('pcm_') and t.get('bits') not in (16,24): why.append(f"{t.get('bits')} bit statt 16/24 bit")
     elif codec=='aac' and t.get('bitrate') and t['bitrate']<64000: why.append(f"AAC unter 64 kbps")
     if t.get('rate') and t['rate']!=44100: why.append(f"{_khz(t['rate'])} kHz statt 44.1 kHz")
     if t.get('channels') and t['channels']!=2: why.append('Mono' if t['channels']==1 else f"{t['channels']} Kanäle")
-    return ('; '.join(why) or 'Nicht MCX-tauglich')+'.\nErst beim Export entsteht eine einfache WAV (16 bit, 44.1 kHz, Stereo) auf dem Ziel. Das Original bleibt unverändert.'
+    return ('; '.join(why) or 'Nicht MCX-tauglich')+after
 
 def fill_bitrates(db,progress=None,stop=None):
     """Probe tracks imported before bitrates were stored. Runs in the background, a few per second."""
@@ -283,6 +340,28 @@ def volumes():
             except OSError: pass
     return out
 
+def eject_command(path):
+    """Command that safely ejects the drive mounted at path (like Finder's ⏏), or None if it is no mounted volume.
+
+    macOS: diskutil flushes the write cache and ejects the whole stick. Linux: gio (desktop) or umount."""
+    p=Path(path)
+    try:
+        if p.is_symlink() or not os.path.ismount(p) or p.resolve()==Path('/'): return None
+    except OSError: return None
+    if sys.platform=='darwin': return ['/usr/sbin/diskutil','eject',str(p)]
+    if shutil.which('gio'): return ['gio','mount','--eject',str(p)]
+    return ['umount',str(p)]
+
+def volume_for(path,vols):
+    """Mount path of the volume (from volumes()) that contains path, else None."""
+    try: p=Path(path).expanduser().resolve()
+    except OSError: return None
+    for v in vols:
+        try: root=Path(v['path']).resolve()
+        except OSError: continue
+        if p==root or p.is_relative_to(root): return v['path']
+    return None
+
 def add_entries(db,pid,ids):
     if not db.execute('SELECT id FROM playlists WHERE id=? AND smart=\'\'',(pid,)).fetchone(): raise ValueError('Keine bearbeitbare Playlist.')
     pos=db.execute('SELECT COALESCE(MAX(position),-1)+1 FROM entries WHERE playlist_id=?',(pid,)).fetchone()[0]
@@ -305,12 +384,119 @@ def smart_match(t,r):
         return True
     except (TypeError,ValueError): return False
 
-def playlist_tracks(db,pid):
+def playlist_tracks(db,pid,deep=False):
+    """Tracks of a playlist. deep: followed by the tracks of all sub-playlists (tree order, each track once),
+    like a folder that shows everything inside it."""
     p=db.execute('SELECT * FROM playlists WHERE id=?',(pid,)).fetchone()
     if not p: raise ValueError('Playlist nicht gefunden.')
     if p['smart']:
-        return [dict(t) for t in db.execute('SELECT * FROM tracks ORDER BY title COLLATE NOCASE,id') if smart_match(t,json.loads(p['smart']))]
-    return [dict(t) for t in db.execute('SELECT t.* FROM entries e JOIN tracks t ON t.id=e.track_id WHERE e.playlist_id=? ORDER BY e.position,e.track_id',(pid,))]
+        own=[dict(t) for t in db.execute('SELECT * FROM tracks ORDER BY title COLLATE NOCASE,id') if smart_match(t,json.loads(p['smart']))]
+    else:
+        own=[dict(t) for t in db.execute('SELECT t.* FROM entries e JOIN tracks t ON t.id=e.track_id WHERE e.playlist_id=? ORDER BY e.position,e.track_id',(pid,))]
+    if not deep: return own
+    out,seen=[],set()
+    for t in own+[t for child in playlist_children(db,pid) for t in playlist_tracks(db,child,True)]:
+        if t['id'] not in seen: seen.add(t['id']); out.append(t)
+    return out
+
+def playlist_children(db,pid):
+    return [r[0] for r in db.execute('SELECT id FROM playlists WHERE parent_id IS ? ORDER BY name COLLATE NOCASE,id',(pid,))]
+
+def playlist_descendants(db,pid):
+    out=[]; todo=playlist_children(db,pid)
+    while todo:
+        x=todo.pop(0); out.append(x); todo.extend(playlist_children(db,x))
+    return out
+
+def playlist_path(db,pid):
+    """Names from the top level down to the playlist, e.g. ['Techno', 'Raw']."""
+    names=[]; seen=set()
+    while pid:
+        if pid in seen: raise ValueError('Playlist-Zyklus.')
+        seen.add(pid)
+        p=db.execute('SELECT name,parent_id FROM playlists WHERE id=?',(pid,)).fetchone()
+        if not p: break
+        names.append(p['name']); pid=p['parent_id']
+    return list(reversed(names))
+
+def move_playlist(db,pid,parent_id):
+    """Moves a playlist (with everything below it) into parent_id, or to the top level with None."""
+    if not db.execute('SELECT id FROM playlists WHERE id=?',(pid,)).fetchone(): raise ValueError('Playlist nicht gefunden.')
+    if parent_id is not None:
+        parent_id=int(parent_id)
+        if parent_id==pid or parent_id in playlist_descendants(db,pid): raise ValueError('Eine Playlist kann nicht in sich selbst liegen.')
+        if not db.execute("SELECT id FROM playlists WHERE id=? AND smart=''",(parent_id,)).fetchone():
+            raise ValueError('Ziel ist keine normale Playlist.')
+    db.execute('UPDATE playlists SET parent_id=? WHERE id=?',(parent_id,pid)); db.commit()
+
+def playlists_from_folders(db,root,depth=1):
+    """Playlists that mirror the folders on disk: the chosen folder becomes a playlist, each subfolder
+    (up to `depth` levels) a sub-playlist. Every library track below the folder lands in the playlist of
+    its folder (deeper folders count to their ancestor at `depth`). Existing playlists with the same name
+    in the same place are reused, so running it again only adds what is new."""
+    root=Path(root).expanduser().resolve()
+    if not root.is_dir(): raise ValueError('Ordner existiert nicht.')
+    depth=max(0,int(depth))
+    def node(name,parent):
+        row=db.execute("SELECT id FROM playlists WHERE parent_id IS ? AND smart='' AND name=? COLLATE NOCASE",(parent,name)).fetchone()
+        if row: return row[0],False
+        return db.execute("INSERT INTO playlists(name,parent_id,smart) VALUES(?,?,'')",(name,parent)).lastrowid,True
+    made,added=0,0; ids={}
+    top,new=node(root.name or str(root),None); made+=new
+    for t in db.execute('SELECT id,path FROM tracks ORDER BY path'):
+        try: rel=Path(t['path']).resolve().relative_to(root)
+        except (ValueError,OSError): continue
+        pid=top
+        for part in rel.parent.parts[:depth]:
+            key=(pid,part.casefold())
+            if key not in ids:
+                ids[key],new=node(part,pid); made+=new
+            pid=ids[key]
+        before=db.total_changes
+        add_entries(db,pid,[t['id']]); added+=db.total_changes-before
+    db.commit()
+    return {'playlist':top,'created':made,'added':added}
+
+# ---------- hot cues (8 like the MCX8000 pads) ----------
+
+HOT_CUES=8
+
+def hot_cues(db,tid):
+    """{slot: seconds} of a track; slots 1-8."""
+    return {r['slot']:r['position'] for r in db.execute('SELECT slot,position FROM hot_cues WHERE track_id=? ORDER BY slot',(tid,))}
+
+def set_hot_cue(db,tid,slot,position):
+    slot=int(slot); position=float(position)
+    if not 1<=slot<=HOT_CUES: raise ValueError(f'Hot Cue {slot}: nur 1–{HOT_CUES}.')
+    if not math.isfinite(position) or position<0: raise ValueError('Position ungültig.')
+    db.execute('INSERT OR REPLACE INTO hot_cues(track_id,slot,position) VALUES(?,?,?)',(tid,slot,round(position,4))); db.commit()
+
+def delete_hot_cue(db,tid,slot):
+    db.execute('DELETE FROM hot_cues WHERE track_id=? AND slot=?',(tid,int(slot))); db.commit()
+
+def _seconds(value,what):
+    value=float(value)
+    if not math.isfinite(value) or value<0: raise ValueError(f'{what}: Position ungültig.')
+    return round(value,4)
+
+def set_cue(db,tid,position):
+    """Main cue (start point) set by hand. None: back to the automatic cue of the analysis."""
+    db.execute('UPDATE tracks SET cue=? WHERE id=?',(None if position is None else _seconds(position,'Cue'),tid)); db.commit()
+
+LOOP_BEATS=(4,8,16,32)
+
+def track_loop(db,tid):
+    """The track's saved loop: {'start','end','beats'} in seconds, or None."""
+    r=db.execute('SELECT start,end,beats FROM loops WHERE track_id=?',(tid,)).fetchone()
+    return dict(r) if r else None
+
+def set_loop(db,tid,start,end,beats=None):
+    start,end=_seconds(start,'Loop'),_seconds(end,'Loop')
+    if end<=start: raise ValueError('Loop: das Ende muss nach dem Anfang liegen.')
+    db.execute('INSERT OR REPLACE INTO loops(track_id,start,end,beats) VALUES(?,?,?,?)',(tid,start,end,beats)); db.commit()
+
+def delete_loop(db,tid):
+    db.execute('DELETE FROM loops WHERE track_id=?',(tid,)); db.commit()
 
 def clean(name,limit=100):
     name=unicodedata.normalize('NFC',str(name))
@@ -351,17 +537,40 @@ def atomic_text(path,content):
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
+APPLEDOUBLE_MAGIC=b'\x00\x05\x16\x07'
+
+def remove_appledouble(root):
+    """Delete macOS AppleDouble files ("._name") in and next to root. Returns how many were removed.
+
+    On FAT32 macOS keeps extended attributes (e.g. com.apple.provenance, added to every file a process
+    writes) in a "._" sibling. Players see them as broken tracks/playlists. Only files that start with
+    the AppleDouble signature are deleted; removing one also drops the attribute for good."""
+    root=Path(root)
+    if not root.is_dir() or root.is_symlink(): return 0
+    candidates=[root.parent/('._'+root.name)]
+    for dirpath,_dirnames,filenames in os.walk(root,onerror=lambda _e:None,followlinks=False):
+        candidates.extend(Path(dirpath)/name for name in filenames if name.startswith('._'))
+    removed=0
+    for p in candidates:
+        try:
+            if p.is_symlink() or not p.is_file(): continue
+            with open(p,'rb') as f:
+                if f.read(4)!=APPLEDOUBLE_MAGIC: continue
+            p.unlink(); removed+=1
+        except OSError: pass
+    return removed
+
 def export_plan(db,pids,convert):
     if not pids: raise ValueError('Mindestens eine Playlist wählen.')
-    picks={int(pid):playlist_tracks(db,int(pid)) for pid in pids}
+    picks={int(pid):playlist_tracks(db,int(pid),deep=True) for pid in pids}
     tracks={t['id']:t for ts in picks.values() for t in ts}
     missing=[t['title'] for t in tracks.values() if not Path(t['path']).is_file()]
     warnings=[t['title'] for t in tracks.values() if compatibility(t)!='ok']
     return picks,tracks,missing,warnings
 
 def conversion_counts(tracks):
-    """{'wav': n, 'copy': n} for an export plan with conversion on."""
-    out={'wav':0,'copy':0}
+    """{'wav': n, 'mp3': n, 'copy': n} for an export plan with conversion on."""
+    out={'wav':0,'mp3':0,'copy':0}
     for t in tracks.values(): out[(conversion(t) or {'kind':'copy'})['kind']]+=1
     return out
 
@@ -369,6 +578,7 @@ def portable_export(db,target,pids,convert=False):
     picks,tracks,missing,warnings=export_plan(db,pids,convert)
     if missing: raise ValueError('Fehlende Dateien: '+', '.join(missing[:8]))
     if convert and warnings and not shutil.which('ffmpeg'): raise ValueError('FFmpeg fehlt für die Konvertierung.')
+    if convert and any((conversion(t) or {}).get('kind')=='mp3' for t in tracks.values()) and not mp3_encoder(): raise ValueError(MP3_MISSING)
     target,root,marker=managed_dir(target)
     manifest=json.loads(marker.read_text()) if marker.exists() else {'format':1,'tracks':{},'playlists':{}}
     if manifest.get('format')!=1: raise ValueError('Unbekannte Manifestversion.')
@@ -390,7 +600,7 @@ def portable_export(db,target,pids,convert=False):
         if dst.is_symlink(): raise ValueError('Symlink im Exportziel.')
         if dst.exists() and previous.get('source')==t['fingerprint'] and previous.get('output')==sha(dst): skipped+=1; continue
         if dst.exists() and not previous: raise ValueError(f'Unbekannte Datei am Ziel: {name}')
-        estimate=int((t['duration'] or 0)*44100*4)+1024*1024 if trans else st.st_size
+        estimate=estimated_bytes(t,conv) if trans else st.st_size
         if shutil.disk_usage(root).free<estimate+1024*1024: raise ValueError('Nicht genügend freier Speicher am Ziel.')
         if not trans and st.st_size>=2**32: raise ValueError('Datei überschreitet FAT32-Limit.')
         fd,tmp=tempfile.mkstemp(prefix='.sape-',suffix=ext,dir=dst.parent); os.close(fd)
@@ -419,5 +629,6 @@ def portable_export(db,target,pids,convert=False):
         atomic_text(p,'\n'.join(lines)+'\n')
         manifest['playlists'][name]={'id':pid,'tracks':len(ts)}
         atomic_text(marker,json.dumps(manifest,indent=2,ensure_ascii=False))
+    remove_appledouble(root)
     return {'path':str(root),'copied':copied,'converted':converted,'skipped':skipped,'playlists':len(picks),
             'warnings':warnings if not convert else [],'native':False,'message':'Portabler Export, keine DENONDJ2-Datenbank.'}

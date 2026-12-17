@@ -89,7 +89,12 @@ QPushButton[kind="primary"] {{ background:{c['gold']}; border-color:{c['gold']};
 QPushButton[kind="primary"]:hover {{ background:{c['gold_hover']}; color:{c['gold_text']}; }}
 QPushButton[kind="transport"], QToolButton[kind="transport"] {{ min-width:30px; font-size:15px; padding:5px 10px; }}
 QPushButton[kind="cue"] {{ color:{c['gold']}; font-weight:800; letter-spacing:1px; }}
+QPushButton[kind="hot"], QPushButton[kind="quantize"] {{ padding:0; min-height:0; font-weight:800; color:{c['muted']}; }}
+QPushButton[kind="quantize"]:checked {{ color:{c['gold']}; border-color:{c['gold']}; background:{c['gold_soft']}; }}
 QToolButton::menu-indicator {{ image:none; width:0; }}
+QToolButton#eject {{ background:transparent; border:0; padding:0 2px; min-height:0; color:{c['muted']}; font-size:13px; }}
+QToolButton#eject:hover {{ color:{c['gold']}; }}
+QToolButton#eject:disabled {{ color:{c['faint']}; }}
 QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{ background:#181c24; border:1px solid #3b4350; border-radius:6px; padding:5px 8px; selection-background-color:{c['gold_soft']}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color:{c['gold']}; }}
 QLineEdit#search {{ padding:7px 10px; }}
@@ -99,6 +104,9 @@ QCheckBox::indicator {{ width:15px; height:15px; }}
 QTableView {{ background:{c['bg']}; alternate-background-color:{c['band'][1]}; border:0; gridline-color:transparent; selection-background-color:{c['select']}; selection-color:{c['text']}; outline:0; }}
 QTableView::item {{ border-bottom:1px solid {c['line']}; padding:0 6px; }}
 QTableView::item:selected {{ background:{c['select']}; }}
+QTreeWidget#files {{ background:{c['bg']}; border:0; selection-background-color:{c['select']}; selection-color:{c['text']}; outline:0; }}
+QTreeWidget#files::item {{ border-bottom:1px solid {c['line']}; padding:3px 6px; }}
+QTreeWidget#files::item:selected {{ background:{c['select']}; color:{c['text']}; }}
 QHeaderView::section {{ background:{c['bg']}; color:{c['muted']}; border:0; border-bottom:1px solid {c['line']}; padding:7px 6px; font-size:10px; font-weight:700; letter-spacing:.5px; }}
 QHeaderView::section:hover {{ color:{c['text']}; }}
 QFrame#player {{ background:#16191f; border:0; border-top:1px solid {c['line']}; }}

@@ -14,11 +14,14 @@ try:
 except ImportError:  # the library works without analysis
     np = None
 
-VERSION = 1
+VERSION = 3            # 2: cue on the first sound, beat phase checked against the kick punch; 3: time-exact detail waveform
 SR = 22050            # analysis sample rate
 HOP = 128             # 5.8 ms per spectral frame
 NFFT = 1024
 OVERVIEW = 1024       # columns of the overview waveform
+DETAIL_HOP = 128      # detail waveform: one column per 5.8 ms (172 per second)
+DETAIL_BANDS = (200.0, 2000.0)   # crossovers low/mid/high, same as the overview
+DETAIL_SMOOTH = ((15.0, 20.0), (8.0, 10.0), (4.0, 5.0))   # per band: trailing mean, release (ms)
 # Same ranges Engine Prime offers; None searches 60-200 BPM with a prior around 120.
 BPM_RANGES = {'auto': None, '58-115': (58, 115), '68-135': (68, 135), '78-155': (78, 155),
               '88-175': (88, 175), '98-195': (98, 195)}
@@ -34,6 +37,7 @@ K_FILTERS = (([1.53512485958697, -2.69169618940638, 1.19839281085285], [1.0, -1.
 # Spectral-flux peaks lead the transient by ~7 ms (the window sees it early); measured on synthetic kicks.
 ONSET_LAG = -0.007
 TEMPO_WINDOW = 600    # seconds used for tempo/phase
+SIXTEENTH_SWITCH = 1.25   # kick punch this much stronger a quarter beat away moves the grid there
 LONG_TRACK = 1200     # longer files are decoded mono to bound memory
 
 
@@ -121,7 +125,8 @@ def _normalize_onset(o, fps):
 # ---------- spectral pass ----------
 
 def _spectral(y, sr):
-    """Per frame: 3-band amplitude (low/mid/high), full and low-band spectral flux."""
+    """Per frame: 3-band amplitude (low/mid/high), spectral flux of the full band, the low band
+    (< 170 Hz) and the kick punch (100-580 Hz: kick body, no hats, little rumble)."""
     frames = _frames(y, NFFT, HOP)
     n = len(frames)
     win = np.hanning(NFFT).astype(np.float32)
@@ -133,10 +138,12 @@ def _spectral(y, sr):
     M = np.zeros((len(freqs), len(groups)), np.float32)
     for j, (g, _) in enumerate(groups): M[g, j] = 1 / len(g)
     low = np.array([top <= 170 for _, top in groups])
+    punch = np.array([120 <= top <= 600 for _, top in groups])
     W = np.stack([(freqs >= a) & (freqs < b) for a, b in ((20, 200), (200, 2000), (2000, sr))], 1).astype(np.float32)
     wave = np.empty((n, 3), np.float32)
     flux = np.empty(n, np.float32)
     flux_low = np.empty(n, np.float32)
+    flux_punch = np.empty(n, np.float32)
     prev, scale = None, 4.0 / NFFT
     for s in range(0, n, 4096):
         X = np.abs(np.fft.rfft(frames[s:s + 4096] * win, axis=1)).astype(np.float32) * scale
@@ -147,8 +154,9 @@ def _spectral(y, sr):
         np.maximum(D, 0, out=D)
         flux[s:e] = D.sum(1)
         flux_low[s:e] = D[:, low].sum(1)
+        flux_punch[s:e] = D[:, punch].sum(1)
         prev = B[-1:]
-    return wave, flux, flux_low
+    return wave, flux, flux_low, flux_punch
 
 
 # ---------- tempo and beatgrid ----------
@@ -237,6 +245,25 @@ def _beat_phase(o, fps, bpm, c, attack=None):
     if attack is not None: t0 = _align(attack, fps, p, t0, p / 12)
     return float((t0 - ONSET_LAG) % p)
 
+def _comb(o, fps, p, t, span):
+    """Onset strength of a beat grid at phase t, allowing each beat +-span."""
+    beats = np.arange(int(len(o) / fps / p) + 2) * p
+    d = np.linspace(-span, span, 33)[:, None]
+    return float(np.interp((t + d + beats) * fps, np.arange(len(o)), o, left=0, right=0).sum(1).max())
+
+def _sixteenth(o_punch, attack, fps, p, t0):
+    """The low band can lock onto rumble or a bassline a sixteenth beside the kick. The kick punch
+    then peaks a quarter beat away: move there when it is clearly stronger. Half a beat is not
+    considered (claps, snares and hats sit there)."""
+    t = t0 + ONSET_LAG
+    span = p / 16
+    here = _comb(o_punch, fps, p, t, span)
+    k, best = max(((k, _comb(o_punch, fps, p, t + k * p / 4, span)) for k in (-1, 1)), key=lambda kv: kv[1])
+    if here <= 0 or best < SIXTEENTH_SWITCH * here: return t0
+    t = _align(o_punch, fps, p, t + k * p / 4, span)
+    t = _align(attack, fps, p, t, p / 12)
+    return float((t - ONSET_LAG) % p)
+
 def _downbeat(wave, fps, t0, p, duration):
     """Which of the four beat phases starts a bar: sections in dance music change on beat 1."""
     nb = int((duration - t0) / p)
@@ -256,20 +283,22 @@ def _downbeat(wave, fps, t0, p, duration):
     score = nov + bar
     return int(np.argmax([score[ph::4].sum() for ph in range(4)]))
 
-def _tempo_grid(wave, flux, flux_low, fps, duration, bpm_range):
+def _tempo_grid(wave, flux, flux_low, flux_punch, fps, duration, bpm_range, bpm=None):
+    """Tempo (unless given), beat phase and downbeat."""
     if duration < 8: return None
     lim = int(TEMPO_WINDOW * fps)        # constant tempo is assumed; long mixes would only cost memory
     o_full, o_low = _normalize_onset(flux[:lim], fps), _normalize_onset(flux_low[:lim], fps)
-    o_tempo = o_full + o_low
-    lo, hi = bpm_range or (60, 200)
-    bpm = _tempo(o_tempo, fps, lo, hi)
-    if not bpm: return None
+    if not bpm:
+        lo, hi = bpm_range or (60, 200)
+        bpm = _tempo(o_full + o_low, fps, lo, hi)
+        if not bpm: return None
     # Kicks define the beat in dance music; offbeat hats would pull a full-band phase by half a beat.
     c_low, s_low = _phase_strength(o_low, fps, bpm)
     c_full, s_full = _phase_strength(o_full, fps, bpm)
     o_phase, c = (o_low, c_low) if s_low >= 0.6 * s_full else (o_full, c_full)
     p = 60 / bpm
     t0 = _beat_phase(o_phase, fps, bpm, c, o_full if o_phase is o_low else None)
+    t0 = _sixteenth(_normalize_onset(flux_punch[:lim], fps), o_full, fps, p, t0)
     if t0 > p - 0.03: t0 -= p            # a beat right at 0:00 must not wrap to the end of the period
     grid_start = t0 + _downbeat(wave, fps, t0, p, duration) * p
     return {'bpm': round(bpm, 3), 'grid_start': round(grid_start, 4),
@@ -359,25 +388,93 @@ def loudness(x, sr):
 
 # ---------- waveform, cue ----------
 
-def _waveforms(wave):
+def _overview(wave):
     ref = np.percentile(wave, 99.5, axis=0)
     ref[ref <= 1e-9] = 1
     w = np.clip(wave / ref, 0, 1)
-    m = len(w) // 2 * 2
-    detail = w[:m].reshape(-1, 2, 3).max(1) if m else w
     edges = np.linspace(0, len(w), OVERVIEW + 1).astype(int)[:-1]
-    overview = np.maximum.reduceat(w, edges, axis=0)
-    u8 = lambda a: np.round(a * 255).astype(np.uint8).tobytes()
-    return u8(overview), zlib.compress(u8(detail), 6)
+    return np.round(np.maximum.reduceat(w, edges, axis=0) * 255).astype(np.uint8).tobytes()
+
+def _lowpass_response(fc, sr, nfft, taps=1023):
+    """Magnitude of a Blackman-windowed sinc low-pass, applied with zero phase (no delay)."""
+    n = np.arange(taps) - (taps - 1) / 2
+    h = np.sinc(2 * fc / sr * n) * np.blackman(taps)
+    return np.abs(np.fft.rfft(h / h.sum(), nfft))
+
+def _release(x, tau):
+    """Peak hold with exponential release (tau in columns): exact attacks, smooth decays."""
+    a = math.exp(-1.0 / tau) if tau > 0 else 0.0
+    out = x.tolist(); prev = 0.0
+    for i, v in enumerate(out):
+        prev = v if v > prev * a else prev * a
+        out[i] = prev
+    return np.asarray(out, np.float32)
+
+def _detail_waveform(y, sr):
+    """3-band amplitude envelope (low/mid/high) per DETAIL_HOP samples, aligned to the attacks:
+    zero-phase band split, analytic-signal envelope, trailing mean (an attack starts where it
+    starts), maximum per column, then a short release. Processed in sections to bound memory."""
+    hop, margin = DETAIL_HOP, 4096
+    nfft = 1 << 18
+    step = nfft - 2 * margin
+    step -= step % hop
+    lo, lm = (_lowpass_response(f, sr, nfft) for f in DETAIL_BANDS)
+    masks = (lo, np.clip(lm - lo, 0, None), np.clip(1 - lm, 0, None))
+    widths = [max(1, int(ms / 1000 * sr)) for ms, _ in DETAIL_SMOOTH]
+    n_cols = len(y) // hop
+    cols = np.zeros((n_cols, 3), np.float32)
+    half = nfft // 2
+    for start in range(0, n_cols * hop, step):
+        a, b = start - margin, start + step + margin
+        seg = np.zeros(nfft, np.float64)
+        src = y[max(0, a):min(len(y), b)]
+        seg[max(0, -a):max(0, -a) + len(src)] = src
+        Y = np.fft.rfft(seg)
+        c0 = start // hop
+        c1 = min(n_cols, (start + step) // hop)
+        if c1 <= c0: continue
+        for band, (mask, w) in enumerate(zip(masks, widths)):
+            Z = np.zeros(nfft, np.complex128)
+            Z[:half + 1] = Y * mask
+            Z[1:half] *= 2                                   # analytic signal: |z| is the envelope
+            env = np.abs(np.fft.ifft(Z))
+            cs = np.concatenate([[0.0], np.cumsum(env)])
+            i = np.arange(margin, margin + (c1 - c0) * hop)
+            mean = (cs[i + 1] - cs[i + 1 - w]) / w           # trailing window, margin >= w
+            cols[c0:c1, band] = mean.reshape(-1, hop).max(1)
+    fps = sr / hop
+    for band, (_, rel) in enumerate(DETAIL_SMOOTH):
+        cols[:, band] = _release(cols[:, band], rel / 1000 * fps)
+    ref = np.percentile(cols, 99.5, axis=0) if len(cols) else np.ones(3)
+    ref[ref <= 1e-9] = 1
+    u8 = np.round(np.clip(cols / ref, 0, 1) * 255).astype(np.uint8)
+    return zlib.compress(u8.tobytes(), 6), fps
 
 def _first_sound(y, sr):
-    n = int(sr * 0.01)
+    """Start of the first sustained sound: 5 ms blocks above -45 dB of the loud part
+    (95th percentile), at least 4 of 6 blocks in a row, so a lone click does not count."""
+    n = max(1, int(sr * 0.005))
     m = len(y) // n * n
     if not m: return 0.0
-    rms = np.sqrt((y[:m].reshape(-1, n).astype(np.float64) ** 2).mean(1))
-    thr = max(0.001, 0.02 * float(np.percentile(rms, 95)))
-    hit = np.where(rms > thr)[0]
+    rms = np.sqrt((np.asarray(y[:m], np.float64).reshape(-1, n) ** 2).mean(1))
+    thr = max(10 ** (-60 / 20), float(np.percentile(rms, 95)) * 10 ** (-45 / 20))
+    above = rms > thr
+    k = 6
+    run = np.convolve(above.astype(np.int32), np.ones(k, np.int32))[k - 1:]   # run[i] = above[i:i+k].sum()
+    hit = np.where(above & (run >= 4))[0]
     return float(hit[0] * n / sr) if len(hit) else 0.0
+
+CUE_SNAP = (0.04, 0.015)   # a grid beat up to 40 ms before or 15 ms after the first sound counts as "the" start
+
+def auto_cue(first, grid_start=None, bpm=None):
+    """Cue on the first sound; on the grid beat instead when one lies right at it."""
+    first = max(0.0, float(first or 0.0))
+    if grid_start is not None and bpm:
+        p = 60.0 / bpm
+        beat = grid_start + round((first - grid_start) / p) * p
+        if -CUE_SNAP[0] <= beat - first <= CUE_SNAP[1]:
+            return round(max(0.0, beat), 4)
+    return round(first, 4)
 
 
 # ---------- entry points ----------
@@ -388,24 +485,21 @@ def analyze_signal(x, sr=SR, bpm_range=None):
     y = np.ascontiguousarray(x.mean(1))
     duration = len(y) / sr
     fps = sr / HOP
-    wave, flux, flux_low = _spectral(y, sr)
-    grid = _tempo_grid(wave, flux, flux_low, fps, duration, bpm_range)
+    wave, flux, flux_low, flux_punch = _spectral(y, sr)
+    grid = _tempo_grid(wave, flux, flux_low, flux_punch, fps, duration, bpm_range)
     key, key_conf = _key(_chroma(y, sr)[0])
     first = _first_sound(y, sr)
-    cue = first
-    if grid:
-        p = 60 / grid['bpm']
-        cue = grid['grid_start'] + math.ceil((first - 0.03 - grid['grid_start']) / p) * p
-        cue = max(0.0, cue)
+    cue = auto_cue(first, grid['grid_start'], grid['bpm']) if grid else round(first, 4)
     peak = float(np.abs(x).max()) if len(x) else 0
-    overview, detail = _waveforms(wave)
+    overview = _overview(wave)
+    detail, detail_fps = _detail_waveform(y, sr)
     return {'version': VERSION, 'duration': round(duration, 3),
             'bpm': grid['bpm'] if grid else None, 'bpm_confidence': grid['bpm_confidence'] if grid else 0.0,
             'grid_start': grid['grid_start'] if grid else None,
             'key': key, 'key_confidence': key_conf,
             'lufs': loudness(x, sr), 'peak_db': round(20 * math.log10(peak), 2) if peak > 0 else None,
-            'first_sound': round(first, 4), 'cue': round(cue, 4),
-            'overview': overview, 'detail': detail, 'detail_fps': fps / 2}
+            'first_sound': round(first, 4), 'cue': cue,
+            'overview': overview, 'detail': detail, 'detail_fps': detail_fps}
 
 def analyze_file(path, channels=None, bpm_range=None, duration=None):
     if duration and duration > LONG_TRACK: channels = 1
@@ -454,6 +548,50 @@ def analyze_tracks(db, ids, bpm_range=None, progress=None, workers=None, lock=No
                 errors.append(f"{t['title']}: {e}")
             if progress: progress(done + len(errors), len(tracks))
     return {'analyzed': done, 'errors': errors}
+
+def needs_upgrade(db, ids=None):
+    """Older analyses whose file is unchanged: tempo, key, loudness and overview still hold;
+    beat phase, first sound, cue and the detail waveform are computed anew (upgrade_analyses)."""
+    rows = db.execute('SELECT t.id FROM analysis a JOIN tracks t ON t.id=a.track_id '
+                      'WHERE a.version>=1 AND a.version<? AND a.fingerprint=t.fingerprint', (VERSION,)).fetchall()
+    wanted = None if ids is None else {int(i) for i in ids}
+    return [r['id'] for r in rows if wanted is None or r['id'] in wanted]
+
+def upgrade_analyses(db, ids=None, progress=None, lock=None, stop=None):
+    """Brings older analyses to the current version without a full analysis: the beat phase is
+    checked at the stored tempo; first sound, cue and the detail waveform are recomputed. BPM, key,
+    loudness, overview and the track's own BPM/key fields stay as they are."""
+    if not available(): return {'updated': 0, 'errors': []}
+    todo = needs_upgrade(db, ids)
+    done, errors = 0, []
+    for n, track_id in enumerate(todo, 1):
+        if stop is not None and stop.is_set(): break
+        row = db.execute('SELECT t.path, t.title, t.fingerprint, t.channels, t.duration, a.bpm, a.grid_start '
+                         'FROM tracks t JOIN analysis a ON a.track_id=t.id WHERE t.id=?', (track_id,)).fetchone()
+        try:
+            if not row or not Path(row['path']).is_file(): raise ValueError('Datei fehlt.')
+            long = (row['duration'] or 0) > LONG_TRACK
+            x = decode(row['path'], 1 if long else row['channels'])
+            y = np.ascontiguousarray(x.mean(1))
+            grid_start = row['grid_start']
+            if row['bpm']:
+                wave, flux, flux_low, flux_punch = _spectral(y, SR)
+                grid = _tempo_grid(wave, flux, flux_low, flux_punch, SR / HOP, len(y) / SR, None, row['bpm'])
+                if grid: grid_start = grid['grid_start']
+            first = _first_sound(y, SR)
+            cue = auto_cue(first, grid_start, row['bpm'])
+            detail, detail_fps = _detail_waveform(y, SR)
+            with lock or contextlib.nullcontext():
+                db.execute('UPDATE analysis SET grid_start=?, first_sound=?, cue=?, detail=?, detail_fps=?, version=? '
+                           'WHERE track_id=? AND version>=1 AND version<? AND fingerprint=?',
+                           (grid_start, round(first, 4), cue, detail, detail_fps, VERSION,
+                            track_id, VERSION, row['fingerprint']))
+                db.commit()
+            done += 1
+        except Exception as e:
+            errors.append(f"{row['title'] if row else track_id}: {e}")
+        if progress: progress(n, len(todo))
+    return {'updated': done, 'errors': errors}
 
 def waveform(row):
     """Analysis for drawing: overview and detail as bytes (3 per column/frame: low, mid, high)."""
