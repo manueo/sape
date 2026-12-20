@@ -360,6 +360,26 @@ class NativeExportTests(unittest.TestCase):
         names = {p['name']: len(p['track_ids']) for p in lib['playlists']}
         self.assertEqual(names, {'Techno': 1, 'Techno - Raw': 1})               # parent includes its sub-playlist
 
+    def test_export_order_reaches_the_stick(self):
+        titles = lambda lib, name: [{t['legacy_id']: t['title'] for t in lib['tracks']}[i]
+                                    for p in lib['playlists'] if p['name'] == name for i in p['track_ids']]
+        native.export_native(self.db, self.dest, [self.pid])
+        self.assertEqual(titles(m.read_legacy_library(self.dest), 'Set'), ['Same Title', 'same title'])
+        za = next(lg['id'] for lg in c.sort_logics(self.db) if lg['name'] == 'Künstler Z–A')
+        # merge with an order: the playlist on the stick takes the SAPE order
+        c.set_export_sort(self.db, self.pid, za)
+        native.export_native(self.db, self.dest, [self.pid], merge=True)
+        self.assertEqual(titles(m.read_legacy_library(self.dest), 'Set'), ['Same Title', 'same title'])   # The Artist, Artist
+        # one order for all playlists of this export: an existing playlist on the stick is reordered
+        artist_az = next(lg['id'] for lg in c.sort_logics(self.db) if lg['name'] == 'Künstler A–Z')
+        native.export_native(self.db, self.dest, [self.pid], merge=True, sort=artist_az)
+        self.assertEqual(titles(m.read_legacy_library(self.dest), 'Set'), ['same title', 'Same Title'])   # Artist, The Artist
+        title_az = next(lg['id'] for lg in c.sort_logics(self.db) if lg['name'] == 'Titel A–Z')
+        # a new library with one order for all playlists of this export
+        other = self.root / 'other'; other.mkdir()
+        native.export_native(self.db, other, [self.pid], sort=title_az)
+        self.assertEqual(len(titles(m.read_legacy_library(other), 'Set')), 2)
+
     def test_cue_set_by_hand_wins_over_the_automatic_one(self):
         t = self.tracks['Same Title']
         c.set_cue(self.db, t['id'], 0.4567)

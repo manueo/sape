@@ -12,8 +12,34 @@ def connect(path):
     db.execute('PRAGMA foreign_keys=ON')
     return db
 
-def init(path):
+def _table_columns(db,table):
+    return {r[1] for r in db.execute(f'PRAGMA table_info({table})')}
+
+# What this version adds to a library of an older one (all additive: older SAPE versions keep
+# working with the library, they ignore what they do not know).
+NEW_TABLES=('hot_cues','loops','sort_logics')
+NEW_COLUMNS={'tracks':('bitrate','cue'),'playlists':('export_sort','quick_key')}
+
+def needs_update(db):
+    """An existing library lacks tables or columns of this version (a new, empty file does not count)."""
+    tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'tracks' not in tables: return False
+    if any(t not in tables for t in NEW_TABLES): return True
+    return any(col not in _table_columns(db,table) for table,cols in NEW_COLUMNS.items() for col in cols)
+
+def init(path, backup=True):
+    """Creates the library or brings an older one up to this version. Before an older library is
+    changed, a complete copy goes to Backups/ next to it (sape_backup, kind 'update')."""
+    path=Path(path)
+    if backup and path.is_file():
+        with contextlib.closing(connect(path)) as db:
+            update=needs_update(db)
+            if update:
+                import sape_backup
+                try: print('Sicherung vor dem Update:',sape_backup.create(db,path.parent/sape_backup.FOLDER,'update'),flush=True)
+                except Exception as e: print('Sicherung vor dem Update fehlgeschlagen:',e,file=sys.stderr,flush=True)
     with contextlib.closing(connect(path)) as db, db:
+        had_sorts='sort_logics' in {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         db.executescript("""
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS tracks(
@@ -43,14 +69,25 @@ def init(path):
         CREATE TABLE IF NOT EXISTS loops(
           track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
           start REAL NOT NULL, end REAL NOT NULL, beats INTEGER);
+        CREATE TABLE IF NOT EXISTS sort_logics(
+          id INTEGER PRIMARY KEY, name TEXT NOT NULL, keys TEXT NOT NULL DEFAULT '[]');
         """)
         # added in 0.5: NULL = not probed yet (filled in the background), 0 = unknown
-        cols={r[1] for r in db.execute('PRAGMA table_info(tracks)')}
+        cols=_table_columns(db,'tracks')
         if 'bitrate' not in cols:
             db.execute('ALTER TABLE tracks ADD COLUMN bitrate INTEGER')
         # added in 0.8: the main cue set by hand; NULL = the automatic cue from the analysis
         if 'cue' not in cols:
             db.execute('ALTER TABLE tracks ADD COLUMN cue REAL')
+        # added in 0.9: order on export (NULL = like the parent playlist, 0 = playlist order,
+        # else a sort_logics id) and the quick key ⌘1–⌘9 for sorting tracks in
+        cols=_table_columns(db,'playlists')
+        if 'export_sort' not in cols:
+            db.execute('ALTER TABLE playlists ADD COLUMN export_sort INTEGER')
+        if 'quick_key' not in cols:
+            db.execute('ALTER TABLE playlists ADD COLUMN quick_key INTEGER')
+        if not had_sorts:
+            db.executemany('INSERT INTO sort_logics(name,keys) VALUES(?,?)',[(n,json.dumps(k)) for n,k in DEFAULT_SORTS])
 def sha(path):
     h=hashlib.sha256()
     with open(path,'rb') as f:
@@ -363,10 +400,43 @@ def volume_for(path,vols):
     return None
 
 def add_entries(db,pid,ids):
+    """Appends tracks to a normal playlist; tracks already in it stay where they are.
+    Returns the ids that were really added (for undo)."""
     if not db.execute('SELECT id FROM playlists WHERE id=? AND smart=\'\'',(pid,)).fetchone(): raise ValueError('Keine bearbeitbare Playlist.')
     pos=db.execute('SELECT COALESCE(MAX(position),-1)+1 FROM entries WHERE playlist_id=?',(pid,)).fetchone()[0]
+    added=[]
     for tid in ids:
-        db.execute('INSERT OR IGNORE INTO entries VALUES(?,?,?)',(pid,int(tid),pos)); pos+=1
+        if db.execute('INSERT OR IGNORE INTO entries VALUES(?,?,?)',(pid,int(tid),pos)).rowcount: added.append(int(tid))
+        pos+=1
+    return added
+
+def entry_positions(db,pid,ids):
+    """[(track id, position)] of the given tracks in a playlist, to put them back after removing (undo)."""
+    ids=[int(x) for x in ids]
+    if not ids: return []
+    q=f"SELECT track_id,position FROM entries WHERE playlist_id=? AND track_id IN ({','.join('?'*len(ids))})"
+    return [(r[0],r[1]) for r in db.execute(q,(pid,*ids))]
+
+def restore_entries(db,pid,pairs):
+    """Puts removed entries back at their old positions (undo of remove_entries)."""
+    if not db.execute('SELECT id FROM playlists WHERE id=? AND smart=\'\'',(pid,)).fetchone(): raise ValueError('Playlist gibt es nicht mehr.')
+    # tracks deleted from the library in the meantime are skipped
+    db.executemany('INSERT OR IGNORE INTO entries SELECT ?,id,? FROM tracks WHERE id=?',[(pid,int(p),int(t)) for t,p in pairs]); db.commit()
+
+QUICK_KEYS=range(1,10)
+
+def set_quick_key(db,pid,key):
+    """Quick key ⌘1–⌘9 for sorting tracks into a playlist; each key belongs to one playlist. None removes it."""
+    if key is not None:
+        key=int(key)
+        if key not in QUICK_KEYS: raise ValueError('Schnelltaste: nur 1–9.')
+        if not db.execute("SELECT id FROM playlists WHERE id=? AND smart=''",(pid,)).fetchone(): raise ValueError('Nur normale Playlists bekommen eine Schnelltaste.')
+        db.execute('UPDATE playlists SET quick_key=NULL WHERE quick_key=?',(key,))
+    db.execute('UPDATE playlists SET quick_key=? WHERE id=?',(key,pid)); db.commit()
+
+def quick_key_playlist(db,key):
+    r=db.execute("SELECT id FROM playlists WHERE quick_key=? AND smart='' ORDER BY id LIMIT 1",(int(key),)).fetchone()
+    return r[0] if r else None
 
 def smart_match(t,r):
     try:
@@ -456,6 +526,129 @@ def playlists_from_folders(db,root,depth=1):
         add_entries(db,pid,[t['id']]); added+=db.total_changes-before
     db.commit()
     return {'playlist':top,'created':made,'added':added}
+
+# ---------- sort logics: the order of a playlist on export ----------
+
+SORT_FIELDS=[('artist','Künstler'),('title','Titel'),('album','Album'),('genre','Genre'),('bpm','BPM'),
+             ('key','Tonart (Camelot)'),('energy','Energy'),('lufs','Lautheit (LUFS)'),('duration','Dauer'),
+             ('added','Hinzugefügt'),('tags','Tags'),('file','Dateiname'),('position','Playlist-Reihenfolge')]
+SORT_LABEL=dict(SORT_FIELDS)
+SORT_LEVELS=4
+# put into a library once, when it gets sort logics; afterwards they belong to the user
+DEFAULT_SORTS=[('Künstler A–Z',[['artist','asc'],['title','asc']]),
+               ('Künstler Z–A',[['artist','desc'],['title','asc']]),
+               ('Titel A–Z',[['title','asc']]),
+               ('BPM aufsteigend',[['bpm','asc'],['artist','asc']]),
+               ('BPM absteigend',[['bpm','desc'],['artist','asc']]),
+               ('Tonart (Camelot), dann BPM',[['key','asc'],['bpm','asc']]),
+               ('Energy, dann BPM',[['energy','asc'],['bpm','asc']]),
+               ('Neueste zuerst',[['added','desc']])]
+ORDER_NAME='Playlist-Reihenfolge'
+
+def _clean_keys(keys):
+    out=[]
+    for k in keys or []:
+        field,direction=(list(k)+['asc'])[:2]
+        if field not in SORT_LABEL: raise ValueError(f'Unbekanntes Sortierfeld: {field}')
+        if direction not in ('asc','desc'): raise ValueError('Richtung: asc oder desc.')
+        if field not in (f for f,_ in out): out.append([field,direction])
+    if not out: raise ValueError('Mindestens ein Sortierfeld wählen.')
+    return out[:SORT_LEVELS]
+
+def sort_logics(db):
+    """[{'id','name','keys'}] in the order they were made."""
+    out=[]
+    for r in db.execute('SELECT id,name,keys FROM sort_logics ORDER BY id'):
+        try: keys=_clean_keys(json.loads(r['keys']))
+        except (ValueError,TypeError): keys=[]
+        out.append({'id':r['id'],'name':r['name'],'keys':keys})
+    return out
+
+def save_sort_logic(db,lid,name,keys):
+    """Creates (lid None) or changes a sort logic; returns its id."""
+    name=str(name).strip()
+    if not name: raise ValueError('Name fehlt.')
+    keys=json.dumps(_clean_keys(keys))
+    if lid is None: lid=db.execute('INSERT INTO sort_logics(name,keys) VALUES(?,?)',(name,keys)).lastrowid
+    else: db.execute('UPDATE sort_logics SET name=?,keys=? WHERE id=?',(name,keys,lid))
+    db.commit(); return lid
+
+def delete_sort_logic(db,lid):
+    """Playlists that used it go back to 'like the parent'."""
+    db.execute('UPDATE playlists SET export_sort=NULL WHERE export_sort=?',(lid,))
+    db.execute('DELETE FROM sort_logics WHERE id=?',(lid,)); db.commit()
+
+def set_export_sort(db,pid,value):
+    """None = like the parent playlist (top level: playlist order), 0 = playlist order, else a logic id."""
+    if value not in (None,0) and not db.execute('SELECT id FROM sort_logics WHERE id=?',(int(value),)).fetchone():
+        raise ValueError('Sortierlogik nicht gefunden.')
+    db.execute('UPDATE playlists SET export_sort=? WHERE id=?',(None if value is None else int(value),pid)); db.commit()
+
+def _logic(db,value):
+    """{'id','name','keys'} for a stored value: 0 or an unknown id is the playlist order (keys [])."""
+    if value:
+        r=db.execute('SELECT id,name,keys FROM sort_logics WHERE id=?',(int(value),)).fetchone()
+        if r:
+            try: return {'id':r['id'],'name':r['name'],'keys':_clean_keys(json.loads(r['keys']))}
+            except (ValueError,TypeError): pass
+    return {'id':0,'name':ORDER_NAME,'keys':[]}
+
+def effective_sort(db,pid):
+    """The order a playlist gets on export: its own setting, else that of the nearest parent with one,
+    else the playlist order. Adds 'from': the playlist the setting comes from (None: nobody set one)."""
+    seen=set(); at=pid
+    while at and at not in seen:
+        seen.add(at)
+        p=db.execute('SELECT parent_id,export_sort FROM playlists WHERE id=?',(at,)).fetchone()
+        if not p: break
+        if p['export_sort'] is not None: return {**_logic(db,p['export_sort']),'from':at}
+        at=p['parent_id']
+    return {**_logic(db,0),'from':None}
+
+def _fold(text):
+    """Text sort key: case and accents ignored (Ä like A), numbers by value (Track 2 before Track 10)."""
+    s=''.join(ch for ch in unicodedata.normalize('NFKD',str(text or '')) if not unicodedata.combining(ch)).casefold().strip()
+    if not s: return None
+    return [int(x) if i%2 else x for i,x in enumerate(re.split(r'(\d+)',s))]
+
+def sort_value(t,field,index=0):
+    """Sort key of one track for one field; None sorts last in both directions."""
+    if field=='position': return index
+    if field in ('artist','title','album','genre','tags'): return _fold(t.get(field))
+    if field=='file': return _fold(Path(t.get('path') or '').name)
+    if field=='added': return t.get('added') or None
+    if field=='energy': return t.get('energy') or None          # 0 = no energy set
+    if field=='key':
+        code=sape_analysis.camelot(sape_analysis.parse_key(t.get('musical_key') or ''))
+        try: return (int(code[:-1]),code[-1])
+        except (TypeError,ValueError,IndexError): return None
+    v=t.get(field)                                              # bpm, lufs, duration
+    try: v=float(v)
+    except (TypeError,ValueError): return None
+    return v if math.isfinite(v) else None
+
+def sort_tracks(tracks,keys):
+    """Tracks in the order of the sort keys [[field,'asc'|'desc'], ...]; ties keep the playlist order.
+    Missing values (no BPM, no key …) go to the end in both directions."""
+    out=list(enumerate(tracks))
+    for field,direction in reversed(keys or []):
+        vals=[(sort_value(t,field,i),i,t) for i,t in out]
+        have=[x for x in vals if x[0] is not None]
+        have.sort(key=lambda x:x[0],reverse=direction=='desc')   # stable, also reversed
+        out=[(i,t) for _,i,t in have]+[(i,t) for v,i,t in vals if v is None]
+    return [t for _,t in out]
+
+def _with_lufs(db,tracks):
+    lufs={r[0]:r[1] for r in db.execute('SELECT track_id,lufs FROM analysis')}
+    return [{**t,'lufs':lufs.get(t['id'])} for t in tracks]
+
+def ordered_tracks(db,pid,sort=None):
+    """Tracks of a playlist with everything below it, in export order.
+    sort: None = as set for the playlist (effective_sort), 0 = playlist order, or a sort logic id."""
+    tracks=playlist_tracks(db,pid,deep=True)
+    keys=(effective_sort(db,pid) if sort is None else _logic(db,sort))['keys']
+    if any(f=='lufs' for f,_ in keys): tracks=_with_lufs(db,tracks)
+    return sort_tracks(tracks,keys)
 
 # ---------- hot cues (8 like the MCX8000 pads) ----------
 
@@ -560,9 +753,10 @@ def remove_appledouble(root):
         except OSError: pass
     return removed
 
-def export_plan(db,pids,convert):
+def export_plan(db,pids,convert,sort=None):
+    """sort: None = each playlist in the order set for it, 0 = playlist order, else a sort logic id for all."""
     if not pids: raise ValueError('Mindestens eine Playlist wählen.')
-    picks={int(pid):playlist_tracks(db,int(pid),deep=True) for pid in pids}
+    picks={int(pid):ordered_tracks(db,int(pid),sort) for pid in pids}
     tracks={t['id']:t for ts in picks.values() for t in ts}
     missing=[t['title'] for t in tracks.values() if not Path(t['path']).is_file()]
     warnings=[t['title'] for t in tracks.values() if compatibility(t)!='ok']
@@ -574,8 +768,8 @@ def conversion_counts(tracks):
     for t in tracks.values(): out[(conversion(t) or {'kind':'copy'})['kind']]+=1
     return out
 
-def portable_export(db,target,pids,convert=False):
-    picks,tracks,missing,warnings=export_plan(db,pids,convert)
+def portable_export(db,target,pids,convert=False,sort=None):
+    picks,tracks,missing,warnings=export_plan(db,pids,convert,sort)
     if missing: raise ValueError('Fehlende Dateien: '+', '.join(missing[:8]))
     if convert and warnings and not shutil.which('ffmpeg'): raise ValueError('FFmpeg fehlt für die Konvertierung.')
     if convert and any((conversion(t) or {}).get('kind')=='mp3' for t in tracks.values()) and not mp3_encoder(): raise ValueError(MP3_MISSING)
@@ -632,3 +826,60 @@ def portable_export(db,target,pids,convert=False):
     remove_appledouble(root)
     return {'path':str(root),'copied':copied,'converted':converted,'skipped':skipped,'playlists':len(picks),
             'warnings':warnings if not convert else [],'native':False,'message':'Portabler Export, keine DENONDJ2-Datenbank.'}
+
+# ---------- M3U: playlists that point to the files where they are (nothing is copied) ----------
+
+M3U_EXTS=('.m3u','.m3u8')
+
+def m3u_files(db,pids,folder,layout='flat',ext='.m3u'):
+    """{playlist id: file} for exporting playlists into folder.
+    layout 'flat': all in folder, named by their path ("Techno - Raw.m3u");
+    layout 'tree': subfolders like the playlist tree ("Techno/Raw.m3u", next to "Techno.m3u")."""
+    if ext not in M3U_EXTS: raise ValueError('Endung: .m3u oder .m3u8')
+    folder=Path(folder).expanduser().resolve()
+    out,used={},set()
+    for pid in dict.fromkeys(int(p) for p in pids):
+        names=playlist_path(db,pid)
+        if not names: raise ValueError(f'Playlist {pid} nicht gefunden.')
+        if layout=='tree':
+            parts=[clean(n,80) for n in names]; base=folder.joinpath(*parts[:-1])/parts[-1]
+        else: base=folder/clean(' - '.join(names),120)
+        f,n=base.with_name(base.name+ext),2
+        while str(f).casefold() in used:
+            f=base.with_name(f'{base.name} ({n}){ext}'); n+=1
+        used.add(str(f).casefold()); out[pid]=f
+    return out
+
+def m3u_text(tracks,playlist_file,relative=True):
+    """Extended M3U (UTF-8). relative: paths from the folder of the playlist file, else absolute."""
+    base=Path(playlist_file).parent
+    lines=['#EXTM3U']
+    for t in tracks:
+        label=' - '.join(x for x in (t.get('artist'),t.get('title')) if x)
+        label=' '.join(label.split()) or Path(t['path']).stem
+        secs=int(round(t['duration'])) if t.get('duration') else -1
+        lines+=[f'#EXTINF:{secs},{label}',os.path.relpath(t['path'],base) if relative else str(t['path'])]
+    return '\n'.join(lines)+'\n'
+
+def m3u_plan(db,pids,folder,layout='flat',ext='.m3u',sort=None):
+    """[{'pid','file','tracks'}] and how many files exist already and how many tracks are missing."""
+    if not pids: raise ValueError('Mindestens eine Playlist wählen.')
+    files=m3u_files(db,pids,folder,layout,ext)
+    items=[{'pid':pid,'file':f,'tracks':ordered_tracks(db,pid,sort)} for pid,f in files.items()]
+    existing=sum(1 for x in items if x['file'].exists())
+    missing=len({t['id'] for x in items for t in x['tracks'] if not Path(t['path']).is_file()})
+    return items,existing,missing
+
+def export_m3u(db,pids,folder,relative=True,layout='flat',ext='.m3u',sort=None):
+    """Writes one M3U file per playlist (with the tracks of its sub-playlists, in export order).
+    Files of the same name are replaced; nothing else in the folder is touched."""
+    folder=Path(folder).expanduser()
+    if not folder.is_dir(): raise ValueError('Zielordner existiert nicht.')
+    items,existing,missing=m3u_plan(db,pids,folder,layout,ext,sort)
+    for x in items:
+        if x['file'].is_symlink() or (x['file'].exists() and not x['file'].is_file()): raise ValueError(f"Kein normales Ziel: {x['file'].name}")
+    for x in items:
+        x['file'].parent.mkdir(parents=True,exist_ok=True)
+        atomic_text(x['file'],m3u_text(x['tracks'],x['file'],relative))
+    return {'path':str(folder.resolve()),'playlists':len(items),'entries':sum(len(x['tracks']) for x in items),
+            'replaced':existing,'missing':missing,'files':[str(x['file']) for x in items]}

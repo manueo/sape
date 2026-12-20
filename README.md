@@ -6,7 +6,7 @@
 
 Denon no longer supports the MCX8000 in its current software. SAPE is a local-first replacement: a native Mac app (Qt) with a music library, Engine-Prime-style track analysis (tempo, beatgrid, key, loudness, waveform, cue), a preview player and an exporter for USB drives. No account, no cloud, no browser.
 
-> **Status: 0.8.0 / early development.** What changed in which version: [CHANGELOG.md](CHANGELOG.md), in German (in the app: click the version at the top left or *Hilfe → Änderungen*). Library, analysis and the portable export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2) was analysed from real reference sticks (see [analytic.md](analytic.md)); readers and writers for the core (`.dpl`, `.mmp`, `0.egi`–`3.egi`) are integrated. Native export and the stick/file viewer are now usable in the app. The Ngram search index and `4.egi` are not generated yet. First test on a real MCX8000: sticks, tracks and playlists are recognised, and the waveform is there as soon as a track loads, for WAV and MP3.
+> **Status: 0.9.0 / early development.** What changed in which version: [CHANGELOG.md](CHANGELOG.md), in German (in the app: click the version at the top left or *Hilfe → Änderungen*). Library, analysis and the portable export (audio files + M3U8) work. The native MCX8000 format (DENONDJ2) was analysed from real reference sticks (see [analytic.md](analytic.md)); readers and writers for the core (`.dpl`, `.mmp`, `0.egi`–`3.egi`) are integrated. Native export and the stick/file viewer are now usable in the app. The Ngram search index and `4.egi` are not generated yet. First test on a real MCX8000: sticks, tracks and playlists are recognised, and the waveform is there as soon as a track loads, for WAV and MP3.
 
 [Deutsch](README.de.md)
 
@@ -62,6 +62,10 @@ Both launchers use the same library. A second start brings the running window to
 - Hot cues 1–8 like the MCX8000 pads: an empty pad sets the cue, a set pad jumps to it, Shift+click or right click deletes, keys 1–8. With **Q** new hot cues snap to the beat. They show in both waveforms in colour, and the native export writes them to the stick.
 - Library as a tree: playlists nest (e.g. Techno › Raw, Bounce). A parent playlist shows every track below it. Sort playlists in by dragging or with right click → *Verschieben nach*. *Playlist → Playlists aus Ordnern anlegen …* builds the tree from the folders on disk. The view *Nicht einsortiert* lists tracks in no playlist, the *Playlists* column where a track is.
 - Nested and smart playlists (BPM, energy, genre, tags, key; `8A` and `Am` are equivalent). Drag tracks onto playlists, reorder by drag and drop or ⌥↑/⌥↓, drop files from Finder onto the window.
+- **Sorting tracks into playlists with the keyboard**: **→** opens the playlists next to the track (typing filters, Enter adds, a new name creates a playlist), **⌘1–⌘9** sorts straight into the playlist with that quick key (right-click a playlist → *Schnelltaste*, quick key). Then the next track is selected, and if the track was playing, the next one plays. **⌘Z** undoes adding and removing. While dragging, the target playlist gets a gold outline.
+- **Export order** per playlist (export dialog or right-click), sub-playlists inherit it. Your own *sort logics* with up to four levels (artist, title, BPM, key, energy, LUFS, duration, date added …, ascending or descending). Applies to the MCX8000, the portable export and M3U.
+- **M3U export** (*Datei → Playlists als M3U exportieren*, ⇧⌘E): all playlists at once or one by one, tracks linked relative to the playlist file or absolute, flat or in subfolders like in SAPE, `.m3u` or `.m3u8`. Points at the music where it is, copies nothing.
+- **Backups** of the library (`sape_backup.py`): automatic at start and every 24 hours when something changed (the last 7 are kept), by hand, before every library update and before every restore. *Datei → Sicherungen …* lists them and restores with one click. Folder: `Backups/` next to the library, can be changed.
 - Incremental portable export (`SAPE_EXPORT/` with Music/, Playlists/*.m3u8, manifest). On export, `→ WAV` and `→ MP3` tracks are converted (can be turned off), with high-quality resampling where the sample rate differs and dither where bits are reduced. The WAVs carry no tags (title and artist are in the file name and the playlist), the MP3s carry title, artist, album and genre from SAPE. MP3 conversion needs an FFmpeg with libmp3lame (Homebrew's has it).
 - **Native MCX8000 export**: The export dialog has the mode “MCX8000 nativ (DENONDJ2)”. SAPE then writes `DENONDJ2/` with `egiWork/0.egi`–`3.egi`, `.DDJMEMO/*.mmp` for MP3 and `*.mwv` for WAV (tempo, beatgrid, cue, waveform; like Engine Prime, the MCX8000 only reads the name that matches the audio format), `.PLAYLIST/*.dpl` and the audio files. If a `DENONDJ2` library already exists, new tracks and playlists are **added** by default; existing audio, `.mmp` and playlists stay, and only new tracks are copied to the stick. Already present tracks are detected by title/artist/album/duration and not duplicated; playlists with the same name are merged. Tracks that are already on the stick keep their files: WAVs from SAPE 0.6.3 or older have their analysis under the wrong name (`.mmp`), so the MCX8000 draws their waveform only while playing until the library is replaced. Alternatively the library can be replaced, in which case the old one goes to the volume’s trash instead of being deleted file by file from the USB stick. An existing `Engine Library` is left untouched. The native export uses SAPE's analysis (BPM, grid start, cue, 3-band waveform) and SAPE metadata; when adding, existing metadata such as label, track number and comment is preserved. Not generated yet: the Ngram search index and `4.egi`; adding rewrites the EGI metadata, so an existing search index/`4.egi` is not preserved. New tracks still lack label, year and track number from audio tags; the legacy comment is filled from SAPE notes. Very large libraries beyond the page limits below (more than 2046 master entries, 682 group records or 126 overflow slots per table) are rejected with a clear message.
 - **View stick / files**: Click a USB drive in the sidebar to open a read-only view with two tabs. *Playlists* shows the `DENONDJ2` library with the same track and playlist tree as on the device, with *Hinzugefügt* (added) and *Pfad* (path on the stick); every column sorts, the search also finds folders and dates, and double-click reveals the file in Finder. *Files* lists the files on the drive with name, type, size, modification date and path in two collapsible groups: *Tracks* (the music files, expanded) and *Other files* (database, `.mmp`, `.dpl` and everything else, collapsed); the search field filters both. Double-click reveals the selected file in Finder. “Copy to computer …” copies the selection, all tracks or all files to the computer (destination folder, optional folder structure, optional overwrite, progress and cancel). The file list also works when there is no `DENONDJ2` library and therefore includes files that are not in the playlists or the `.egi` catalog. Or use *File → View stick / files …*. The technical side of the native export is documented in [analytic.md](analytic.md).
@@ -75,8 +79,13 @@ Both launchers use the same library. A second start brings the running window to
 | Return / double-click on title or artist | Load and play track |
 | Double-click on genre or tags | Edit the field (Return saves, Esc cancels) |
 | Click on an energy dot | Set the energy |
-| ← / → | 8 beats back / forward |
-| 0–5 | Energy for the selection |
+| ⇧← / ⇧→ | 8 beats back / forward |
+| → | Sort the selection into a playlist (typing filters, Enter or → adds) |
+| ⌘1 … ⌘9 | Straight into the playlist with that quick key |
+| ← | To the sidebar (↑/↓ switches the view, Enter goes back) |
+| E, then 0–5 | Energy for the selection |
+| 1–8 | Hot cues |
+| ⌘Z | Undo adding / removing |
 | ⌥↑ / ⌥↓ | Move up / down in the playlist |
 | Delete | Remove from the playlist |
 | ⌘I | Edit track (changes stay in the library, never in the file) |
@@ -85,6 +94,9 @@ Both launchers use the same library. A second start brings the running window to
 | ⇧⌘A | Analyse selection |
 | ⌘N / ⇧⌘N | New playlist / smart playlist |
 | ⌘E | Export / sync USB |
+| ⇧⌘E | Export playlists as M3U |
+
+All keys in the app: *Hilfe → Tastatur*.
 
 ## Architecture
 
@@ -93,7 +105,8 @@ Both launchers use the same library. A second start brings the running window to
 - `sape_deck.py`: player engine (FFmpeg to PCM, own audio thread, sample-exact loops)
 - `sape_widgets.py`: track table, sidebar, waveform views
 - `sape_theme.py`: colours and stylesheet
-- `sape_core.py`: database, import, playlists, compatibility, portable export
+- `sape_core.py`: database, import, playlists, sort logics, compatibility, portable export, M3U
+- `sape_backup.py`: library backups (SQLite backup API), pruning, restore
 - `sape_analysis.py`: analysis engine (numpy + FFmpeg)
 - `mcx8000.py`: legacy format (`.dpl`, `.mmp`, `.egi`): reader and writers for `.dpl`/`.mmp`
 - `sape_mcx_export.py`, `mcx_templates.py`: native DENONDJ2 writer, catalog/page templates and SAPE-analysis-to-`.mmp` mapping

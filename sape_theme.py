@@ -125,6 +125,11 @@ QMenu::item {{ padding:5px 22px 5px 14px; border-radius:4px; }}
 QMenu::item:selected {{ background:{c['gold_soft']}; color:{c['gold']}; }}
 QMenu::separator {{ height:1px; background:{c['line']}; margin:4px 6px; }}
 QListWidget, QTreeWidget#checklist {{ background:{c['header']}; border:1px solid {c['line']}; border-radius:6px; }}
+QFrame#sortPopup {{ background:{c['surface']}; border:1px solid {c['gold_line']}; border-radius:8px; }}
+QListWidget#sortList {{ background:{c['header']}; outline:0; }}
+QListWidget#sortList::item {{ padding:4px 6px; border-radius:4px; }}
+QListWidget#sortList::item:selected {{ background:{c['gold_soft']}; color:{c['gold']}; }}
+QLabel#sortHead {{ color:{c['gold']}; font-size:10px; font-weight:700; letter-spacing:1px; }}
 QScrollBar:vertical {{ background:transparent; width:10px; margin:0; }}
 QScrollBar::handle:vertical {{ background:#2f3641; border-radius:4px; min-height:30px; margin:2px; }}
 QScrollBar:horizontal {{ background:transparent; height:10px; margin:0; }}

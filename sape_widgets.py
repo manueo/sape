@@ -3,8 +3,8 @@ import json, math, time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import (QAbstractTableModel, QMimeData, QModelIndex, QPointF, QRectF, QSize,
-                            QSortFilterProxyModel, Qt, Signal)
+from PySide6.QtCore import (QAbstractTableModel, QItemSelectionModel, QMimeData, QModelIndex, QPointF, QRect, QRectF, QSize,
+                            QSortFilterProxyModel, Qt, QTimer, Signal)
 from PySide6.QtCore import QStringListModel
 from PySide6.QtGui import QColor, QCursor, QDrag, QFont, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCompleter, QLineEdit, QStyle, QStyledItemDelegate,
@@ -349,8 +349,9 @@ class TrackTable(QTableView):
     """Track list. Emits intents; the window decides what happens."""
     playRequested = Signal()
     playPause = Signal()
-    energyKey = Signal(int)
     removeRequested = Signal()
+    navRequested = Signal()                  # ←: to the sidebar
+    sortRequested = Signal()                 # →: sort the selection into a playlist
     moveRequested = Signal(int)              # -1 up, +1 down (playlists)
     jumpRequested = Signal(int)              # beats, from the arrow keys
     filesDropped = Signal(list)
@@ -401,13 +402,34 @@ class TrackTable(QTableView):
         if k == Qt.Key.Key_Space: return self.playPause.emit()
         if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter): return self.playRequested.emit()
         if k in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace): return self.removeRequested.emit()
-        if Qt.Key.Key_0 <= k <= Qt.Key.Key_5 and not mod & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
-            return self.energyKey.emit(k - Qt.Key.Key_0)
         if mod & Qt.KeyboardModifier.AltModifier and k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             return self.moveRequested.emit(-1 if k == Qt.Key.Key_Up else 1)
         if k in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            return self.jumpRequested.emit(-8 if k == Qt.Key.Key_Left else 8)
+            # ⇧←/⇧→ jump in the player; ← goes to the sidebar, → opens "sort into playlist" next to the row
+            if mod & Qt.KeyboardModifier.ShiftModifier: return self.jumpRequested.emit(-8 if k == Qt.Key.Key_Left else 8)
+            if not mod & ~Qt.KeyboardModifier.KeypadModifier:
+                return (self.navRequested if k == Qt.Key.Key_Left else self.sortRequested).emit()
         super().keyPressEvent(e)
+
+    def select_track(self, tid):
+        """Make the row of track tid the only selected and current row; False if it is not shown."""
+        m = self.model()
+        for r in range(m.rowCount()):
+            if m.index(r, 0).data(TRACK_ROLE)['id'] == tid:
+                self.select_row(r); return True
+        return False
+
+    def select_row(self, r):
+        m = self.model()
+        if not m.rowCount(): return
+        r = max(0, min(r, m.rowCount() - 1))
+        idx = m.index(r, COL['title'])
+        self.selectionModel().setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+        self.scrollTo(idx)
+
+    def row_of(self, tid):
+        m = self.model()
+        return next((r for r in range(m.rowCount()) if m.index(r, 0).data(TRACK_ROLE)['id'] == tid), None)
 
     def selected_ids(self):
         rows = sorted({i.row() for i in self.selectionModel().selectedRows()})
@@ -458,6 +480,10 @@ class NavTree(QTreeWidget):
     tracksDropped = Signal(int, list)
     filesDropped = Signal(list)
     playlistMoved = Signal(int, object)      # playlist id, new parent id or None (top level)
+    leaveRequested = Signal()                # keyboard: back to the track list
+    activated = Signal(object)               # keyboard: Enter on an item (its TRACK_ROLE data)
+    EXPAND_AFTER = 700                       # ms hovering a closed folder while dragging opens it
+    FLASH = 650                              # ms the target stays marked after a drop
 
     def __init__(self):
         super().__init__()
@@ -465,10 +491,98 @@ class NavTree(QTreeWidget):
         self.setHeaderHidden(True); self.setColumnCount(2)
         self.setIndentation(14); self.setRootIsDecorated(True); self.setUniformRowHeights(True)
         self.setAcceptDrops(True); self.setDragEnabled(True); self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDropIndicatorShown(False)    # the target is marked as a whole (paintEvent)
+        # a mouse click keeps the focus in the track list (Space plays there); ← in the list moves it here
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.header().setStretchLastSection(False)
         self.header().setSectionResizeMode(0, self.header().ResizeMode.Stretch)
         self.header().setSectionResizeMode(1, self.header().ResizeMode.ResizeToContents)
+        self.drop_target = None              # item marked while something is dragged over it
+        self._expand = QTimer(self); self._expand.setSingleShot(True); self._expand.timeout.connect(self._expand_target)
+        self._flash = QTimer(self); self._flash.setSingleShot(True); self._flash.timeout.connect(lambda: self.mark(None))
+
+    # ----- marking the drop target -----
+    def mark(self, item):
+        if item is not self.drop_target:
+            self.drop_target = item
+            self._expand.stop()
+            if item is not None and item.childCount() and not item.isExpanded(): self._expand.start(self.EXPAND_AFTER)
+            self.viewport().update()
+
+    def _expand_target(self):
+        if self.drop_target is not None: self.drop_target.setExpanded(True)
+
+    def flash(self, item):
+        """Keep the target marked for a moment after the drop: you see where the tracks went."""
+        self.mark(item); self._expand.stop(); self._flash.start(self.FLASH)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        item = self.drop_target
+        if item is None: return
+        try: r = self.visualItemRect(item)
+        except RuntimeError: self.drop_target = None; return   # item was deleted (sidebar rebuilt)
+        if not r.isValid(): return
+        r = QRect(2, r.top() + 1, self.viewport().width() - 4, r.height() - 2)
+        p = QPainter(self.viewport()); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fill = QColor(C['gold']); fill.setAlpha(60)
+        p.setBrush(fill); p.setPen(QPen(QColor(C['gold']), 1.6))
+        p.drawRoundedRect(QRectF(r).adjusted(0.8, 0.8, -0.8, -0.8), 6, 6)
+        p.end()
+
+    # ----- keyboard (focus comes from the track list with ←) -----
+    def keyPressEvent(self, e):
+        k = e.key(); item = self.currentItem()
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            info = item.data(0, TRACK_ROLE) if item else None
+            if info: self.activated.emit(info)
+            return self.leaveRequested.emit()
+        if k in (Qt.Key.Key_Escape, Qt.Key.Key_Tab, Qt.Key.Key_Backtab): return self.leaveRequested.emit()
+        if k == Qt.Key.Key_Space: return e.ignore()          # the window plays / pauses
+        if k == Qt.Key.Key_Right and not e.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
+            if item is not None and item.childCount() and not item.isExpanded(): item.setExpanded(True); return
+            return self.leaveRequested.emit()
+        if k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            # skip headings and placeholders (not selectable)
+            items = [it for it in self._visible_items() if it.flags() & Qt.ItemFlag.ItemIsSelectable]
+            if items:
+                i = items.index(item) if item in items else -1
+                i = max(0, min(len(items) - 1, i + (1 if k == Qt.Key.Key_Down else -1)))
+                self.setCurrentItem(items[i]); self.scrollToItem(items[i])
+            return
+        super().keyPressEvent(e)
+
+    def _visible_items(self):
+        out = []
+        def walk(it):
+            for i in range(it.childCount()):
+                ch = it.child(i)
+                if ch.isHidden(): continue
+                out.append(ch)
+                if ch.isExpanded(): walk(ch)
+        walk(self.invisibleRootItem())
+        return out
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e); self.viewport().update()
+
+    def item_for(self, kind, key):
+        """The item of a view ('view', key) or playlist ('playlist', id)."""
+        for it in self.findItems('', Qt.MatchFlag.MatchContains | Qt.MatchFlag.MatchRecursive):
+            info = it.data(0, TRACK_ROLE)
+            if info and info[0] == kind and info[1] == key: return it
+        return None
+
+    def clear(self):
+        # the window rebuilds the sidebar after a drop: the marked target must survive that
+        info = self.drop_target.data(0, TRACK_ROLE) if self.drop_target is not None and self._flash.isActive() else None
+        self.drop_target = None
+        super().clear()
+        self._keep = info
+
+    def restore_mark(self):
+        info, self._keep = getattr(self, '_keep', None), None
+        if info: self.drop_target = self.item_for(info[0], info[1]); self.viewport().update()
 
     def _target(self, e):
         item = self.itemAt(e.position().toPoint())
@@ -501,27 +615,37 @@ class NavTree(QTreeWidget):
         else: e.ignore()
 
     def dragMoveEvent(self, e):
-        md = e.mimeData()
+        super().dragMoveEvent(e)             # scrolls the sidebar near its edges; the decision follows
+        md = e.mimeData(); item = self.itemAt(e.position().toPoint())
         if md.hasFormat(PLAYLIST_MIME):
             target = self._playlist_target(e)
-            if target and target[1] != self._dragged_playlist(md): e.setDropAction(Qt.DropAction.MoveAction); e.accept()
-            else: e.ignore()
+            if target and target[1] != self._dragged_playlist(md):
+                e.setDropAction(Qt.DropAction.MoveAction); e.accept(); self.mark(item)
+            else: e.ignore(); self.mark(None)
             return
-        if md.hasUrls() or (md.hasFormat(TRACK_MIME) and self._target(e)):
-            e.setDropAction(Qt.DropAction.CopyAction); e.accept()
-        else: e.ignore()
+        if md.hasFormat(TRACK_MIME) and self._target(e):
+            e.setDropAction(Qt.DropAction.CopyAction); e.accept(); self.mark(item)
+        elif md.hasUrls():
+            e.setDropAction(Qt.DropAction.CopyAction); e.accept(); self.mark(None)
+        else: e.ignore(); self.mark(None)
+
+    def dragLeaveEvent(self, e):
+        super().dragLeaveEvent(e); self.mark(None)
 
     def dropEvent(self, e):
-        md = e.mimeData()
+        md = e.mimeData(); item = self.itemAt(e.position().toPoint())
+        self._expand.stop()
         if md.hasFormat(PLAYLIST_MIME):
             target, pid = self._playlist_target(e), self._dragged_playlist(md)
             if target and pid is not None and target[1] != pid:
                 e.setDropAction(Qt.DropAction.MoveAction); e.accept()
-                self.playlistMoved.emit(pid, target[1]); return
-            e.ignore(); return
+                self.mark(None); self.playlistMoved.emit(pid, target[1]); return
+            self.mark(None); e.ignore(); return
         if md.hasFormat(TRACK_MIME) and (target := self._target(e)):
-            self.tracksDropped.emit(target[1], json.loads(bytes(md.data(TRACK_MIME)).decode()))
-            e.setDropAction(Qt.DropAction.CopyAction); e.accept(); return
+            e.setDropAction(Qt.DropAction.CopyAction); e.accept()
+            self.flash(item)
+            self.tracksDropped.emit(target[1], json.loads(bytes(md.data(TRACK_MIME)).decode())); return
+        self.mark(None)
         if md.hasUrls():
             paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
             if paths: self.filesDropped.emit(paths)

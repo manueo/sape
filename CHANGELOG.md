@@ -2,6 +2,42 @@
 
 Die neueste Version steht oben. In der App: Klick auf die Versionsnummer oben links oder *Hilfe → Änderungen*.
 
+## 0.9.0 · 20.12.2026
+
+**Einsortieren mit der Tastatur**
+- **→** in der Trackliste öffnet neben dem Track die Liste der Playlists. Tippen filtert, ↑/↓ wählt, **Enter** oder noch einmal **→** legt den Track hinein. Gibt es den getippten Namen noch nicht, legt Enter die Playlist an. Vorgewählt ist die zuletzt benutzte Playlist, → → wiederholt also das letzte Einsortieren.
+- **⌘1 … ⌘9** sortiert sofort ein, ohne Nachfrage. Die Schnelltaste vergibst du per Rechtsklick auf eine Playlist → *Schnelltaste*. Sie steht dann in der Seitenleiste neben der Playlist und im Menü *Playlist → Sofort einsortieren*.
+- Danach springt die Auswahl zum nächsten Track, und lief der Track gerade, spielt der nächste an. So geht eine ganze Liste ohne Maus: hören, einsortieren, weiter. Gut mit der Ansicht *Nicht einsortiert*. Abschaltbar unter *Playlist → Nach dem Einsortieren zum nächsten Track*.
+- ✓ in der Liste: Der Track liegt schon in dieser Playlist, Enter nimmt ihn wieder heraus. ⇧Enter sortiert ein und lässt die Liste offen, für eine zweite Playlist.
+- **⌘Z** macht Einsortieren und Entfernen aus Playlists rückgängig, auch nach dem Ziehen.
+- **←** wechselt in die Seitenleiste. Dort wechselt ↑/↓ sofort die Ansicht, ← und → klappen Ordner zu und auf, Enter oder Esc geht zurück in die Liste.
+- Im Suchfeld: ↓ oder Enter geht in die Liste, Esc leert die Suche.
+- **Geändert:** 8 Beats springen jetzt mit **⇧← / ⇧→** statt ← / →.
+- Energy per Tastatur geht wieder: **E**, dann **0–5**. Die Ziffern allein gehören seit 0.7 den Hot Cues, deshalb kam Energy über die Tasten 1–5 nicht mehr an.
+- Alle Tasten auf einen Blick: *Hilfe → Tastatur*.
+
+**Ziehen in Playlists**
+- Beim Ziehen von Tracks auf die Seitenleiste ist die Playlist unter dem Mauszeiger golden umrandet. Nach dem Loslassen leuchtet sie kurz nach, so siehst du, wo die Tracks gelandet sind. Ein zugeklappter Ordner klappt auf, wenn du kurz darüber bleibst.
+
+**Sortierung beim Export**
+- Pro Playlist einstellbar, in welcher Reihenfolge die Tracks auf dem Stick stehen: im Export-Dialog rechts neben jeder Playlist oder per Rechtsklick → *Sortierung beim Export*. Die Einstellung bleibt gespeichert und gilt bei jedem Export. Unterplaylists übernehmen sie von der übergeordneten Playlist (↳), solange sie keine eigene haben. Steht sie nicht auf Playlist-Reihenfolge, zeigt die Playlist-Ansicht oben „beim Export sortiert: …“.
+- Oben im Export-Dialog lässt sich ein einzelner Export auch komplett gleich sortieren.
+- *Playlist → Sortierlogiken*: eigene Sortierungen mit bis zu vier Stufen anlegen, z. B. „BPM aufsteigend, dann Künstler“, mit Vorschau. Felder: Künstler, Titel, Album, Genre, BPM, Tonart (Camelot), Energy, LUFS, Dauer, Hinzugefügt, Tags, Dateiname und Playlist-Reihenfolge, jeweils auf- oder absteigend. Fertig dabei: Künstler A–Z und Z–A, Titel A–Z, BPM auf- und absteigend, Tonart + BPM, Energy + BPM, Neueste zuerst. Tracks ohne Wert (kein BPM, keine Tonart …) stehen immer am Ende.
+- Gilt für den MCX8000-Export, den portablen Export und M3U. Ergänzt der MCX8000-Export eine Bibliothek auf dem Stick, bekommt eine dort schon vorhandene Playlist die neue Reihenfolge, sobald eine Sortierlogik gilt. Ohne Einstellung bleibt alles wie bisher.
+
+**M3U-Export**
+- *Datei → Playlists als M3U exportieren …* (⇧⌘E): alle oder ausgewählte Playlists auf einmal, eine einzelne per Rechtsklick → *Als M3U exportieren …*. Pro Playlist entsteht eine Datei, die auf die Musik an ihrem Ort verweist. Kopiert wird nichts.
+- Einstellbar: Tracks relativ zur Playlist-Datei oder absolut verlinken, alle Dateien in einem Ordner („Techno - Raw.m3u“) oder in Unterordnern wie in SAPE („Techno/Raw.m3u“), Endung .m3u oder .m3u8 (beide UTF-8) und die Sortierung. Eine übergeordnete Playlist enthält die Tracks ihrer Unterplaylists.
+
+**Sicherungen der Bibliothek**
+- Automatisch: kurz nach dem Start und dann alle 24 Stunden, sofern sich etwas geändert hat. Die letzten 7 bleiben, die Zahl ist einstellbar.
+- Von Hand: *Datei → Bibliothek jetzt sichern*, oder unter *Datei → Sicherungen …* mit *Sichern unter …* an einen Ort deiner Wahl, etwa auf einen Stick.
+- Vor jedem Update, das die Bibliothek erweitert, und vor jedem Wiederherstellen sichert SAPE von selbst.
+- *Datei → Sicherungen …* listet alle Sicherungen mit Datum, Art und Inhalt. Wiederherstellen geht mit einem Klick, auch aus einer Datei von woanders. Gesichert wird die ganze Bibliothek (Tracks, Playlists, Analysen, Cues, Hot Cues, Loops, Sortierlogiken, Schnelltasten), nicht die Musikdateien. Ordner: `Backups` neben der Bibliothek, änderbar.
+
+**Deine Bibliothek**
+- Beim ersten Start von 0.9.0 bekommt die Bibliothek eine Tabelle (Sortierlogiken) und zwei Spalten bei den Playlists (Sortierung, Schnelltaste) dazu. Vorher sichert SAPE sie nach `Backups/` (Art „vor Update“). Tracks, Playlists, Analysen und Cues bleiben unverändert, und ältere SAPE-Versionen öffnen die Bibliothek weiterhin.
+
 ## 0.8.0 · 16.12.2026
 
 **Eigener Player**

@@ -1,9 +1,9 @@
 """SAPE main window (Qt): library, playlists, analysis, player, export."""
-import json, os, re, shutil, subprocess, sys, threading
+import json, os, re, shutil, sqlite3, subprocess, sys, threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QFileSystemWatcher, QItemSelectionModel, QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QFileSystemWatcher, QItemSelectionModel, QPoint, QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
@@ -16,6 +16,7 @@ import sape_core as c
 import mcx8000 as mcx
 import sape_filecopy as fc
 import sape_mcx_export
+import sape_backup as sbk
 import sape_theme
 from sape_theme import C
 from sape_widgets import (COL, COLUMNS, INLINE, TRACK_ROLE, DetailWave, ElideMiddleDelegate, EnergyDelegate, InlineDelegate, KeyDelegate,
@@ -259,7 +260,7 @@ class ExportDialog(QDialog):
     def __init__(self, parent, db, playlists, volumes, target='', preselect=(), mode='portable', replace=False):
         super().__init__(parent)
         self.db = db
-        self.setWindowTitle('Export / USB synchronisieren'); self.setMinimumSize(560, 520)
+        self.setWindowTitle('Export / USB synchronisieren'); self.setMinimumSize(700, 560)
         lay = QVBoxLayout(self)
         self.mode = QComboBox()
         self.mode.addItem('Portabler Export (SAPE_EXPORT · M3U8)', 'portable')
@@ -276,15 +277,19 @@ class ExportDialog(QDialog):
             for v in volumes: self.vol.addItem(f"{v['name']} · {size_text(v['free'])} frei", v['path'])
             self.vol.currentIndexChanged.connect(lambda: self.vol.currentData() and self.target.setText(self.vol.currentData()))
             form.addRow('Laufwerk', self.vol)
-        self.tree = QTreeWidget(); self.tree.setObjectName('checklist'); self.tree.setHeaderHidden(True)
-        def walk(parent_id, node):
-            for p in playlists:
-                if p['parent_id'] != parent_id: continue
-                it = QTreeWidgetItem([f"{p['name']}  ({len(p.get('all_ids', p['track_ids']))})"]); it.setData(0, TRACK_ROLE, p['id'])
-                it.setCheckState(0, Qt.CheckState.Checked if p['id'] in preselect else Qt.CheckState.Unchecked)
-                node.addChild(it); walk(p['id'], it)
-        walk(None, self.tree.invisibleRootItem())
-        self.tree.expandAll(); lay.addWidget(QLabel('Playlists')); lay.addWidget(self.tree, 1)
+        self.tree = QTreeWidget(); self.tree.setObjectName('checklist'); self.tree.setHeaderHidden(True); self.tree.setColumnCount(2)
+        fill_check_tree(self.tree, playlists, preselect)
+        hh = self.tree.header(); hh.setStretchLastSection(False)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch); hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed); hh.resizeSection(1, 250)
+        head = QHBoxLayout(); head.addWidget(QLabel('Playlists')); head.addStretch(1)
+        head.addWidget(QLabel('Sortierung')); self.sort_all = sort_override_box(db)
+        self.sort_all.setToolTip('Reihenfolge der Tracks in den Playlists auf dem Ziel.\n'
+                                 'Wie bei jeder Playlist eingestellt (rechts neben der Playlist, bleibt gespeichert;\n'
+                                 '↳ = wie die übergeordnete Playlist), oder für diesen Export alle gleich.')
+        head.addWidget(self.sort_all)
+        logics = QPushButton('Sortierlogiken …'); logics.clicked.connect(self.edit_logics); head.addWidget(logics)
+        lay.addLayout(head); lay.addWidget(self.tree, 1)
+        self.fill_sorts()
         self.convert = QCheckBox('Für den MCX8000 konvertieren (verlustfrei → WAV 16 bit / 44.1 kHz, verlustbehaftet → MP3 320 kbps)')
         self.convert.setChecked(True); lay.addWidget(self.convert)
         self.existing_mode = QComboBox()
@@ -296,6 +301,7 @@ class ExportDialog(QDialog):
         bb = QDialogButtonBox(); self.go = bb.addButton('Synchronisieren', QDialogButtonBox.ButtonRole.AcceptRole); bb.addButton(QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.check); bb.rejected.connect(self.reject); lay.addWidget(bb)
         self.tree.itemChanged.connect(self.update_plan); self.convert.toggled.connect(self.update_plan)
+        self.sort_all.currentIndexChanged.connect(self.sort_all_changed)
         self.target.textChanged.connect(self.update_plan); self.mode.currentIndexChanged.connect(self.mode_changed)
         self.existing_mode.currentIndexChanged.connect(self.update_plan)
         self.mode_changed()
@@ -318,20 +324,57 @@ class ExportDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, 'Exportziel wählen', self.target.text() or '/Volumes')
         if d: self.target.setText(d)
 
-    def ids(self):
-        out, stack = [], [self.tree.invisibleRootItem()]
-        while stack:
-            it = stack.pop()
-            for i in range(it.childCount()):
-                ch = it.child(i); stack.append(ch)
-                if ch.checkState(0) == Qt.CheckState.Checked: out.append(ch.data(0, TRACK_ROLE))
-        return out
+    def ids(self): return checked_ids(self.tree)
+
+    def sort_override(self):
+        """None: each playlist as set for it; 0 or a logic id: all playlists of this export."""
+        return override_value(self.sort_all)
+
+    def fill_sorts(self):
+        """A combo next to each playlist: its export order (kept with the playlist, sub-playlists inherit it)."""
+        logics = c.sort_logics(self.db)
+        for it in tree_items(self.tree):
+            pid = it.data(0, TRACK_ROLE)
+            row = self.db.execute('SELECT parent_id,export_sort FROM playlists WHERE id=?', (pid,)).fetchone()
+            if not row: continue
+            box = QComboBox(); box.setProperty('pid', pid)
+            current = row['export_sort']
+            if row['parent_id'] is not None:
+                inherited = c.effective_sort(self.db, row['parent_id'])['name']
+                box.addItem(f'↳ {inherited}', INHERIT)
+                box.setItemData(0, f'Wie die übergeordnete Playlist: {inherited}', Qt.ItemDataRole.ToolTipRole)
+                box.addItem(c.ORDER_NAME, 0)
+            else:
+                box.addItem(c.ORDER_NAME, INHERIT)
+                if current == 0: current = None
+            for lg in logics: box.addItem(lg['name'], lg['id'])
+            box.setCurrentIndex(max(0, box.findData(INHERIT if current is None else current)))
+            box.setEnabled(self.sort_override() is None)
+            box.currentIndexChanged.connect(lambda _=0, b=box: self.sort_changed(b))
+            self.tree.setItemWidget(it, 1, box)
+
+    def sort_changed(self, box):
+        value = box.currentData()
+        c.set_export_sort(self.db, box.property('pid'), None if value == INHERIT else value)
+        QTimer.singleShot(0, self.fill_sorts)          # "like the parent (…)" of the sub-playlists follows
+        self.update_plan()
+
+    def sort_all_changed(self):
+        on = self.sort_override() is None
+        for it in tree_items(self.tree):
+            w = self.tree.itemWidget(it, 1)
+            if w is not None: w.setEnabled(on)
+        self.update_plan()
+
+    def edit_logics(self):
+        SortLogicsDialog(self, self.db, getattr(self.parent(), 'sample_tracks', lambda: [])()).exec()
+        fill_override_box(self.sort_all, self.db); self.fill_sorts(); self.sort_all_changed()
 
     def update_plan(self):
         ids = self.ids()
         native = self.mode.currentData() == 'native'
         if not ids: self.plan.setText('Mindestens eine Playlist wählen.'); self.go.setEnabled(False); return
-        try: picks, tracks, missing, warnings = c.export_plan(self.db, ids, self.convert.isChecked())
+        try: picks, tracks, missing, warnings = c.export_plan(self.db, ids, self.convert.isChecked(), self.sort_override())
         except ValueError as e: self.plan.setText(str(e)); self.go.setEnabled(False); return
         txt = f"{len(tracks)} Tracks · {len(picks)} Playlists · {size_text(sum(t['bytes'] for t in tracks.values()))} Originaldaten"
         if warnings and self.convert.isChecked():
@@ -443,6 +486,509 @@ class StickCopyDialog(QDialog):
         self.update_plan()
         if self.go.isEnabled():
             self.accept()
+
+
+def quick_text(n):
+    """⌘3 on the Mac, Ctrl+3 elsewhere."""
+    return QKeySequence(f'Ctrl+{n}').toString(QKeySequence.SequenceFormat.NativeText)
+
+
+INHERIT = -1      # combo value for "like the parent playlist" (stored as NULL)
+
+
+def fill_check_tree(tree, playlists, preselect=(), count=True):
+    """Playlist tree with check boxes (export, M3U)."""
+    tree.clear()
+    def walk(parent_id, node):
+        for p in playlists:
+            if p['parent_id'] != parent_id: continue
+            text = f"{p['name']}  ({len(p.get('all_ids', p.get('track_ids', [])))})" if count else p['name']
+            it = QTreeWidgetItem([text]); it.setData(0, TRACK_ROLE, p['id'])
+            it.setCheckState(0, Qt.CheckState.Checked if p['id'] in preselect else Qt.CheckState.Unchecked)
+            node.addChild(it); walk(p['id'], it)
+    walk(None, tree.invisibleRootItem())
+    tree.expandAll()
+
+
+def tree_items(tree):
+    out, stack = [], [tree.invisibleRootItem()]
+    while stack:
+        it = stack.pop()
+        for i in range(it.childCount()):
+            ch = it.child(i); out.append(ch); stack.append(ch)
+    return out
+
+
+def checked_ids(tree):
+    return [it.data(0, TRACK_ROLE) for it in tree_items(tree) if it.checkState(0) == Qt.CheckState.Checked]
+
+
+def sort_override_box(db, what='Alle Playlists'):
+    """Combo: keep each playlist's export order (None) or one order for all (0 or a logic id)."""
+    box = QComboBox(); fill_override_box(box, db, what); return box
+
+
+def fill_override_box(box, db, what='Alle Playlists'):
+    current = box.currentData()
+    box.blockSignals(True); box.clear()
+    box.addItem('Wie bei jeder Playlist eingestellt', INHERIT)
+    box.addItem(f'{what}: {c.ORDER_NAME}', 0)
+    for lg in c.sort_logics(db): box.addItem(f"{what}: {lg['name']}", lg['id'])
+    box.setCurrentIndex(max(0, box.findData(current if current is not None else INHERIT)))
+    box.blockSignals(False)
+
+
+def override_value(box):
+    v = box.currentData()
+    return None if v in (None, INHERIT) else v
+
+
+class SortPopup(QFrame):
+    """→ in the track list: the playlist the selected tracks go into. Typing filters, ↑/↓ choose,
+    Enter (or → again) sorts in and closes, ⇧Enter sorts in and stays open, ⌘1–9 are the quick keys,
+    Esc or ← go back. A playlist that has all of them already takes them out again (✓)."""
+    chosen = Signal(object, bool)            # playlist id or ('new', name); stay open
+
+    def __init__(self, parent, playlists, state, title, preselect=None):
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.setObjectName('sortPopup'); self.setFixedWidth(360)
+        self.playlists, self.state, self.preselect = [p for p in playlists if not p['smart']], state, preselect
+        lay = QVBoxLayout(self); lay.setContentsMargins(10, 9, 10, 9); lay.setSpacing(6)
+        head = QLabel('EINSORTIEREN · ' + title.upper(), objectName='sortHead'); head.setMinimumWidth(10); lay.addWidget(head)
+        self.filter = QLineEdit(); self.filter.setPlaceholderText('Playlist suchen oder neu anlegen …')
+        self.filter.installEventFilter(self); lay.addWidget(self.filter)
+        self.list = QListWidget(objectName='sortList'); self.list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.list.itemClicked.connect(lambda it: self.choose(it, bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)))
+        lay.addWidget(self.list)
+        hint = QLabel('Enter einsortieren · ⇧Enter weitere · ✓ = schon drin (Enter nimmt heraus) · Esc zurück')
+        hint.setProperty('role', 'hint'); hint.setWordWrap(True); lay.addWidget(hint)
+        self.filter.textChanged.connect(self.fill)
+        self.fill()
+
+    def set_state(self, playlists, state):
+        current = self.list.currentItem().data(Qt.ItemDataRole.UserRole) if self.list.currentItem() else None
+        self.playlists, self.state = [p for p in playlists if not p['smart']], state
+        self.preselect = current if isinstance(current, int) else self.preselect
+        self.fill()
+
+    def fill(self):
+        text = self.filter.text().strip(); tokens = text.casefold().split()
+        self.list.clear()
+        for p in self.playlists:
+            if tokens and not all(t in p['path'].casefold() for t in tokens): continue
+            mark = {'all': '✓  ', 'some': '◐  '}.get(self.state.get(p['id']), '     ')
+            label = p['path'] if tokens else '    ' * p['depth'] + p['name']
+            it = QListWidgetItem(mark + label + (f"     {quick_text(p['quick_key'])}" if p.get('quick_key') else ''))
+            it.setData(Qt.ItemDataRole.UserRole, p['id'])
+            it.setToolTip({'all': 'Alle gewählten Tracks sind schon drin: Enter nimmt sie heraus',
+                           'some': 'Ein Teil ist schon drin: Enter fügt den Rest hinzu'}.get(self.state.get(p['id']), p['path']))
+            self.list.addItem(it)
+        if text and not any(p['name'].casefold() == text.casefold() for p in self.playlists):
+            it = QListWidgetItem(f'＋  Neue Playlist „{text}“'); it.setData(Qt.ItemDataRole.UserRole, ('new', text))
+            self.list.addItem(it)
+        row = 0
+        for i in range(self.list.count()):
+            if not tokens and self.list.item(i).data(Qt.ItemDataRole.UserRole) == self.preselect: row = i
+        if self.list.count(): self.list.setCurrentRow(row)
+        rows = max(1, min(self.list.count(), 14))
+        self.list.setFixedHeight(rows * (self.list.sizeHintForRow(0) if self.list.count() else 24) + 8)
+        self.adjustSize()
+
+    def choose(self, item, keep=False):
+        if item is None: return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not keep: self.close()
+        self.chosen.emit(data, keep)
+        if keep: self.filter.selectAll()
+
+    def eventFilter(self, obj, e):
+        if obj is self.filter and e.type() == QEvent.Type.KeyPress:
+            k, mod = e.key(), e.modifiers()
+            if k in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+                self.list.keyPressEvent(e); return True
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.choose(self.list.currentItem(), bool(mod & Qt.KeyboardModifier.ShiftModifier)); return True
+            if k == Qt.Key.Key_Escape: self.close(); return True
+            if k == Qt.Key.Key_Left and self.filter.cursorPosition() == 0 and not self.filter.hasSelectedText():
+                self.close(); return True
+            if k == Qt.Key.Key_Right and self.filter.cursorPosition() == len(self.filter.text()) and not self.filter.hasSelectedText():
+                self.choose(self.list.currentItem()); return True
+            if mod & Qt.KeyboardModifier.ControlModifier and Qt.Key.Key_1 <= k <= Qt.Key.Key_9:
+                n = k - Qt.Key.Key_0
+                pid = next((p['id'] for p in self.playlists if p.get('quick_key') == n), None)
+                if pid is not None: self.close(); self.chosen.emit(pid, False)
+                return True
+        return super().eventFilter(obj, e)
+
+    def show_at(self, pos):
+        """Opens at pos (global), kept on the screen."""
+        self.adjustSize()
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen else None
+        x, y = pos.x(), pos.y()
+        if area is not None:
+            x = max(area.left(), min(x, area.right() - self.width()))
+            y = max(area.top(), min(y, area.bottom() - self.height()))
+        self.move(x, y); self.show(); self.filter.setFocus()
+
+
+class SortLogicsDialog(QDialog):
+    """Sort logics: named orders for the export (e.g. BPM ascending, then artist). Changes are kept at once."""
+    def __init__(self, parent, db, sample=(), select=None):
+        super().__init__(parent)
+        self.db, self.sample, self.loading = db, list(sample), False
+        self.setWindowTitle('Sortierlogiken'); self.setMinimumSize(760, 460)
+        lay = QVBoxLayout(self)
+        intro = QLabel('Eine Sortierlogik legt fest, in welcher Reihenfolge die Tracks einer Playlist auf dem Stick '
+                       'oder in der M3U-Datei stehen, z. B. „BPM aufsteigend, dann Künstler“. Welche Logik eine Playlist '
+                       'bekommt, stellst du im Export-Dialog oder per Rechtsklick auf die Playlist ein. Unterplaylists '
+                       'übernehmen sie, solange sie keine eigene haben.')
+        intro.setWordWrap(True); intro.setProperty('role', 'hint'); lay.addWidget(intro)
+        body = QHBoxLayout(); lay.addLayout(body, 1)
+        left = QVBoxLayout(); body.addLayout(left, 2)
+        self.list = QListWidget(); left.addWidget(self.list, 1)
+        row = QHBoxLayout(); left.addLayout(row)
+        for text, slot in (('Neu', self.add), ('Duplizieren', self.duplicate), ('Löschen', self.delete)):
+            b = QPushButton(text); b.clicked.connect(slot); row.addWidget(b)
+        right = QVBoxLayout(); body.addLayout(right, 3)
+        form = QFormLayout(); right.addLayout(form)
+        self.name = QLineEdit(); self.name.textEdited.connect(self.save); form.addRow('Name', self.name)
+        self.levels = []
+        for i in range(c.SORT_LEVELS):
+            field = QComboBox()
+            if i: field.addItem('—', '')
+            for key, label in c.SORT_FIELDS: field.addItem(label, key)
+            direction = QComboBox(); direction.addItem('↑ aufsteigend (A–Z, 0–9)', 'asc'); direction.addItem('↓ absteigend (Z–A, 9–0)', 'desc')
+            h = QHBoxLayout(); h.addWidget(field, 3); h.addWidget(direction, 2)
+            form.addRow('Sortieren nach' if i == 0 else 'dann nach', h)
+            field.currentIndexChanged.connect(self.save); direction.currentIndexChanged.connect(self.save)
+            self.levels.append((field, direction))
+        note = QLabel('Leere Werte (kein BPM, keine Tonart, Energy 0 …) stehen immer am Ende. Bei Gleichstand gilt die Playlist-Reihenfolge.')
+        note.setWordWrap(True); note.setProperty('role', 'hint'); right.addWidget(note)
+        self.error = QLabel(); self.error.setProperty('role', 'error'); right.addWidget(self.error)
+        self.preview = QLabel(); self.preview.setWordWrap(True); self.preview.setProperty('role', 'hint')
+        self.preview.setTextFormat(Qt.TextFormat.PlainText); right.addWidget(self.preview, 1, Qt.AlignmentFlag.AlignTop)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close); bb.rejected.connect(self.accept); lay.addWidget(bb)
+        bb.button(QDialogButtonBox.StandardButton.Close).setText('Fertig')
+        self.list.currentRowChanged.connect(self.load)
+        self.fill(select)
+
+    def fill(self, select=None):
+        self.logics = c.sort_logics(self.db)
+        self.list.blockSignals(True); self.list.clear()
+        for lg in self.logics:
+            it = QListWidgetItem(lg['name']); it.setData(Qt.ItemDataRole.UserRole, lg['id']); self.list.addItem(it)
+        self.list.blockSignals(False)
+        ids = [lg['id'] for lg in self.logics]
+        self.list.setCurrentRow(ids.index(select) if select in ids else (0 if ids else -1))
+        self.load(self.list.currentRow())
+
+    def current(self):
+        r = self.list.currentRow()
+        return self.logics[r] if 0 <= r < len(self.logics) else None
+
+    def load(self, _row=None):
+        lg = self.current(); self.loading = True
+        for w in [self.name] + [x for pair in self.levels for x in pair]: w.setEnabled(lg is not None)
+        self.name.setText(lg['name'] if lg else '')
+        keys = lg['keys'] if lg else []
+        for i, (field, direction) in enumerate(self.levels):
+            f, d = keys[i] if i < len(keys) else ('' if i else 'artist', 'asc')
+            field.setCurrentIndex(max(0, field.findData(f))); direction.setCurrentIndex(max(0, direction.findData(d)))
+        self.loading = False; self.error.clear(); self.update_preview()
+
+    def keys(self):
+        return [[f.currentData(), d.currentData()] for f, d in self.levels if f.currentData()]
+
+    def save(self, *_):
+        if self.loading: return
+        lg = self.current()
+        if not lg: return
+        try: c.save_sort_logic(self.db, lg['id'], self.name.text(), self.keys())
+        except ValueError as e: self.error.setText(str(e)); return
+        self.error.clear()
+        lg['name'], lg['keys'] = self.name.text().strip(), self.keys()
+        self.list.currentItem().setText(lg['name']); self.update_preview()
+
+    def update_preview(self):
+        if not self.sample or not self.current(): self.preview.clear(); return
+        rows = c.sort_tracks(self.sample, self.keys())[:8]
+        def line(i, t):
+            parts = [f"{i}. {t.get('artist') or '—'} – {t.get('title') or ''}", bpm_text(t.get('bpm')) + ' BPM']
+            if t.get('camelot'): parts.append(t['camelot'])
+            if t.get('energy'): parts.append(f"Energy {t['energy']}")
+            return ' · '.join(parts)
+        self.preview.setText('So sähe die aktuelle Ansicht aus:\n' + '\n'.join(line(i, t) for i, t in enumerate(rows, 1)))
+
+    def add(self):
+        lid = c.save_sort_logic(self.db, None, 'Neue Sortierlogik', [['artist', 'asc'], ['title', 'asc']])
+        self.fill(lid); self.name.setFocus(); self.name.selectAll()
+
+    def duplicate(self):
+        lg = self.current()
+        if lg: self.fill(c.save_sort_logic(self.db, None, lg['name'] + ' (Kopie)', lg['keys']))
+
+    def delete(self):
+        lg = self.current()
+        if not lg: return
+        n = self.db.execute('SELECT count(*) FROM playlists WHERE export_sort=?', (lg['id'],)).fetchone()[0]
+        text = f'Sortierlogik „{lg["name"]}“ löschen?' + (f'\n{n} Playlist(s) nutzen sie; sie sortieren dann wie ihre übergeordnete Playlist.' if n else '')
+        if QMessageBox.question(self, 'Sortierlogik löschen', text) != QMessageBox.StandardButton.Yes: return
+        c.delete_sort_logic(self.db, lg['id']); self.fill()
+
+
+class M3UDialog(QDialog):
+    """Playlists as M3U files that point to the music where it is (nothing is copied)."""
+    def __init__(self, parent, db, playlists, settings, preselect=()):
+        super().__init__(parent)
+        self.db, self.settings = db, settings
+        self.setWindowTitle('Playlists als M3U exportieren'); self.setMinimumSize(620, 600)
+        lay = QVBoxLayout(self)
+        intro = QLabel('Je Playlist eine M3U-Datei mit Verweisen auf die Musikdateien, die bleiben, wo sie sind. Eine '
+                       'übergeordnete Playlist enthält die Tracks ihrer Unterplaylists. Für DJ-Software, Player oder ein '
+                       'anderes Programm. Zum Mitnehmen auf einen Stick: Export → Portabler Export.')
+        intro.setWordWrap(True); intro.setProperty('role', 'hint'); lay.addWidget(intro)
+        top = QHBoxLayout(); top.addWidget(QLabel('Playlists')); top.addStretch(1)
+        for text, state in (('Alle', Qt.CheckState.Checked), ('Keine', Qt.CheckState.Unchecked)):
+            b = QPushButton(text); b.clicked.connect(lambda _=False, s=state: self.check_all(s)); top.addWidget(b)
+        lay.addLayout(top)
+        self.tree = QTreeWidget(); self.tree.setObjectName('checklist'); self.tree.setHeaderHidden(True)
+        fill_check_tree(self.tree, playlists, preselect); lay.addWidget(self.tree, 1)
+        form = QFormLayout(); lay.addLayout(form)
+        row = QHBoxLayout(); self.folder = QLineEdit(settings.value('m3u/folder', str(Path.home() / 'Music' / 'Playlists')))
+        pick = QPushButton('Wählen …'); pick.clicked.connect(self.pick); row.addWidget(self.folder, 1); row.addWidget(pick)
+        form.addRow('Zielordner', row)
+        self.paths = QComboBox()
+        self.paths.addItem('Relativ zur Playlist-Datei (../Music/Track.mp3)', 'relative')
+        self.paths.addItem('Absolut (/Users/…/Track.mp3)', 'absolute')
+        self.paths.setCurrentIndex(max(0, self.paths.findData(settings.value('m3u/paths', 'relative'))))
+        self.paths.setToolTip('Relativ: funktioniert weiter, wenn Playlists und Musik gemeinsam verschoben werden.\n'
+                              'Absolut: funktioniert, solange die Musik an ihrem Ort bleibt, egal wohin die Playlist wandert.')
+        form.addRow('Tracks verlinken', self.paths)
+        self.layout_box = QComboBox()
+        self.layout_box.addItem('Alle in einen Ordner („Techno - Raw.m3u“)', 'flat')
+        self.layout_box.addItem('Unterordner wie in SAPE („Techno/Raw.m3u“)', 'tree')
+        self.layout_box.setCurrentIndex(max(0, self.layout_box.findData(settings.value('m3u/layout', 'flat'))))
+        form.addRow('Dateien', self.layout_box)
+        self.ext = QComboBox(); self.ext.addItem('.m3u', '.m3u'); self.ext.addItem('.m3u8', '.m3u8')
+        self.ext.setToolTip('Beide in UTF-8. .m3u8 sagt das ausdrücklich, .m3u kennt fast jedes Programm.')
+        self.ext.setCurrentIndex(max(0, self.ext.findData(settings.value('m3u/ext', '.m3u'))))
+        form.addRow('Endung', self.ext)
+        self.sort = sort_override_box(db)
+        self.sort.setToolTip('Reihenfolge der Tracks in jeder Datei. Je Playlist einstellbar per Rechtsklick → Sortierung beim Export.')
+        form.addRow('Sortierung', self.sort)
+        self.plan = QLabel(); self.plan.setWordWrap(True); self.plan.setProperty('role', 'hint'); lay.addWidget(self.plan)
+        bb = QDialogButtonBox(); self.go = bb.addButton('Exportieren', QDialogButtonBox.ButtonRole.AcceptRole)
+        bb.addButton(QDialogButtonBox.StandardButton.Cancel); bb.accepted.connect(self.check); bb.rejected.connect(self.reject); lay.addWidget(bb)
+        for sig in (self.tree.itemChanged, self.folder.textChanged, self.layout_box.currentIndexChanged, self.ext.currentIndexChanged,
+                    self.sort.currentIndexChanged, self.paths.currentIndexChanged):
+            sig.connect(self.update_plan)
+        self.update_plan()
+
+    def check_all(self, state):
+        for it in tree_items(self.tree): it.setCheckState(0, state)
+
+    def pick(self):
+        start = self.folder.text().strip()
+        d = QFileDialog.getExistingDirectory(self, 'Zielordner für die M3U-Dateien', start if Path(start).is_dir() else str(Path.home()))
+        if d: self.folder.setText(d)
+
+    def ids(self): return checked_ids(self.tree)
+
+    def values(self):
+        return dict(pids=self.ids(), folder=Path(self.folder.text().strip()).expanduser(), relative=self.paths.currentData() == 'relative',
+                    layout=self.layout_box.currentData(), ext=self.ext.currentData(), sort=override_value(self.sort))
+
+    def update_plan(self, *_):
+        v = self.values()
+        if not v['pids']: self.plan.setText('Mindestens eine Playlist wählen.'); self.go.setEnabled(False); return
+        if not self.folder.text().strip(): self.plan.setText('Zielordner wählen.'); self.go.setEnabled(False); return
+        try: items, existing, missing = c.m3u_plan(self.db, v['pids'], v['folder'], v['layout'], v['ext'], v['sort'])
+        except ValueError as e: self.plan.setText(str(e)); self.go.setEnabled(False); return
+        root = v['folder'].resolve()
+        first = items[0]['file']
+        txt = (f'{len(items)} Datei(en) mit zusammen {sum(len(x["tracks"]) for x in items)} Einträgen → {root}' if len(items) > 1
+               else f'{len(items[0]["tracks"])} Einträge → {first}')
+        if not v['folder'].exists(): txt += '\nDer Zielordner wird angelegt.'
+        if existing: txt += f'\n{existing} vorhandene Datei(en) gleichen Namens werden ersetzt. Sonst wird im Ordner nichts verändert.'
+        if missing: txt += f'\n{missing} Track(s) fehlen am gespeicherten Ort; sie stehen trotzdem in der Playlist.'
+        self.plan.setText(txt); self.go.setEnabled(True)
+
+    def check(self):
+        v = self.values()
+        if v['folder'].exists() and not v['folder'].is_dir(): QMessageBox.warning(self, 'M3U', 'Das Ziel ist kein Ordner.'); return
+        try: v['folder'].mkdir(parents=True, exist_ok=True)
+        except OSError as e: QMessageBox.warning(self, 'M3U', f'Zielordner lässt sich nicht anlegen: {e}'); return
+        s = self.settings
+        s.setValue('m3u/folder', str(v['folder'])); s.setValue('m3u/paths', self.paths.currentData())
+        s.setValue('m3u/layout', v['layout']); s.setValue('m3u/ext', v['ext'])
+        self.accept()
+
+
+class BackupDialog(QDialog):
+    """Backups of the library: automatic, by hand, restore."""
+    KIND_ORDER = ('manual', 'auto', 'update', 'restore')
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win, s = win, win.settings
+        self.setWindowTitle('Sicherungen der Bibliothek'); self.setMinimumSize(760, 560)
+        lay = QVBoxLayout(self)
+        intro = QLabel('Eine Sicherung ist eine vollständige Kopie der SAPE-Bibliothek: Tracks, Playlists, Analysen, Cues, '
+                       'Hot Cues, Loops, Sortierlogiken und Schnelltasten. Die Musikdateien selbst sind nicht dabei. '
+                       'Vor jedem Update, das die Bibliothek erweitert, und vor jedem Wiederherstellen sichert SAPE von selbst.')
+        intro.setWordWrap(True); intro.setProperty('role', 'hint'); lay.addWidget(intro)
+        form = QFormLayout(); lay.addLayout(form)
+        self.auto = QCheckBox('Beim Start und dann alle 24 Stunden, wenn sich etwas geändert hat')
+        self.auto.setChecked(s.value('backup/auto', True, bool)); form.addRow('Automatisch', self.auto)
+        self.keep = QSpinBox(); self.keep.setRange(1, 60); self.keep.setValue(s.value('backup/keep', sbk.DEFAULT_KEEP_AUTO, int))
+        self.keep.setSuffix(' automatische Sicherungen'); form.addRow('Aufbewahren', self.keep)
+        row = QHBoxLayout(); self.folder = QLineEdit(str(win.backup_folder())); self.folder.setReadOnly(True)
+        pick = QPushButton('Ändern …'); pick.clicked.connect(self.pick); default = QPushButton('Standard'); default.clicked.connect(self.default_folder)
+        row.addWidget(self.folder, 1); row.addWidget(pick); row.addWidget(default); form.addRow('Ordner', row)
+        self.auto.toggled.connect(lambda on: s.setValue('backup/auto', on))
+        self.keep.valueChanged.connect(lambda n: s.setValue('backup/keep', n))
+        self.keep.setMaximumWidth(280)
+        make = QHBoxLayout(); lay.addLayout(make)
+        self.now_btn = QPushButton('Jetzt sichern'); self.now_btn.setProperty('kind', 'primary'); self.now_btn.clicked.connect(self.backup_now)
+        save_as = QPushButton('Sichern unter …'); save_as.setToolTip('Eine Kopie an einen Ort deiner Wahl, z. B. auf einen Stick oder in die Cloud')
+        save_as.clicked.connect(self.save_as)
+        self.summary = QLabel(); self.summary.setProperty('role', 'hint')
+        make.addWidget(self.now_btn); make.addWidget(save_as); make.addStretch(1); make.addWidget(self.summary)
+        self.list = QTreeWidget(); self.list.setObjectName('files'); self.list.setRootIsDecorated(False)
+        self.list.setHeaderLabels(['Zeitpunkt', 'Art', 'Größe', 'Inhalt', 'Datei'])
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list.itemSelectionChanged.connect(self.selection_changed); self.list.itemDoubleClicked.connect(lambda *_: self.restore())
+        lay.addWidget(self.list, 1)
+        buttons = QHBoxLayout(); lay.addLayout(buttons)
+        self.restore_btn = QPushButton('Wiederherstellen …'); self.restore_btn.clicked.connect(self.restore)
+        other = QPushButton('Andere Datei …'); other.setToolTip('Eine Sicherung von woanders wiederherstellen, z. B. von einem Stick')
+        other.clicked.connect(self.restore_other)
+        self.delete_btn = QPushButton('Löschen'); self.delete_btn.clicked.connect(self.delete)
+        self.reveal_btn = QPushButton('Im Finder zeigen'); self.reveal_btn.clicked.connect(self.reveal)
+        close = QPushButton('Schließen'); close.clicked.connect(self.accept)
+        for b in (self.restore_btn, other): buttons.addWidget(b)
+        buttons.addStretch(1)
+        for b in (self.delete_btn, self.reveal_btn, close): buttons.addWidget(b)
+        self.fill()
+
+    def pick(self):
+        d = QFileDialog.getExistingDirectory(self, 'Ordner für Sicherungen', self.folder.text())
+        if d: self.win.settings.setValue('backup/folder', d); self.folder.setText(d); self.fill()
+
+    def default_folder(self):
+        self.win.settings.remove('backup/folder'); self.folder.setText(str(self.win.backup_folder())); self.fill()
+
+    def fill(self):
+        self.backups = sbk.list_backups(*self.win.backup_folders())
+        self.list.clear()
+        for b in self.backups:
+            try: info = sbk.inspect(b['path'], check=False); content = f"{info['tracks']} Tracks · {info['playlists']} Playlists"
+            except sbk.BackupError as e: content = str(e)
+            it = QTreeWidgetItem([b['time'].strftime('%d.%m.%Y %H:%M:%S'), sbk.KINDS[b['kind']], size_text(b['size']), content, b['path'].name])
+            it.setToolTip(4, str(b['path'])); it.setData(0, Qt.ItemDataRole.UserRole, str(b['path']))
+            self.list.addTopLevelItem(it)
+        for col, w in enumerate((150, 130, 80, 190)): self.list.setColumnWidth(col, w)
+        total = sum(b['size'] for b in self.backups)
+        self.summary.setText(f"{len(self.backups)} Sicherung(en) · zusammen {size_text(total)}" if self.backups else 'Noch keine Sicherung.')
+        if self.backups: self.list.setCurrentItem(self.list.topLevelItem(0))
+        self.selection_changed()
+
+    def selected(self):
+        it = self.list.currentItem()
+        return Path(it.data(0, Qt.ItemDataRole.UserRole)) if it else None
+
+    def selection_changed(self):
+        on = self.selected() is not None
+        for b in (self.restore_btn, self.delete_btn, self.reveal_btn): b.setEnabled(on)
+
+    def backup_now(self):
+        if self.win.backup_now(): self.fill()
+
+    def save_as(self):
+        name = f"SAPE-Bibliothek {datetime.now():%Y-%m-%d %H-%M}.sqlite3"
+        path, _ = QFileDialog.getSaveFileName(self, 'Bibliothek sichern unter', str(Path.home() / name), 'SAPE-Bibliothek (*.sqlite3)')
+        if path: self.win.backup_now(path)
+
+    def restore(self):
+        p = self.selected()
+        if p and self.win.restore_backup(p, self): self.accept()
+
+    def restore_other(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Sicherung wiederherstellen', self.folder.text(), 'SAPE-Bibliothek (*.sqlite3 *.db);;Alle Dateien (*)')
+        if path and self.win.restore_backup(Path(path), self): self.accept()
+
+    def delete(self):
+        p = self.selected()
+        if not p: return
+        if QMessageBox.question(self, 'Sicherung löschen', f'{p.name} löschen?') != QMessageBox.StandardButton.Yes: return
+        try: p.unlink()
+        except OSError as e: QMessageBox.warning(self, 'Sicherung löschen', str(e))
+        self.fill()
+
+    def reveal(self):
+        p = self.selected()
+        if p: reveal(str(p))
+
+
+KEYS_HELP = '''# Tastatur
+
+**Trackliste**
+
+| Taste | Funktion |
+| --- | --- |
+| ↑ / ↓ | Track wählen (⇧ dazu: mehrere) |
+| Enter | Track laden und abspielen |
+| Leertaste | Abspielen / Pause |
+| ⇧← / ⇧→ | 8 Beats zurück / vor |
+| **→** | **Einsortieren**: Playlist wählen (tippen filtert, ↑/↓), Enter oder → legt hinein |
+| **⌘1 … ⌘9** | **Sofort einsortieren** in die Playlist mit dieser Schnelltaste |
+| ← | Zur Seitenleiste |
+| E, dann 0–5 | Energy setzen |
+| 1–8 | Hot Cues |
+| L | Zurück in den Loop / Loop verlassen |
+| ⌥↑ / ⌥↓ | In der Playlist nach oben / unten |
+| Entf | Aus der Playlist entfernen |
+| ⌘Z | Einsortieren / Entfernen rückgängig |
+| ⌘I | Track bearbeiten |
+| ⌘F | Suchen (↓ oder Enter: zurück in die Liste, Esc: Suche leeren) |
+
+**Einsortieren (→)**
+
+| Taste | Funktion |
+| --- | --- |
+| Tippen | Playlists filtern; gibt es den Namen nicht: neue Playlist |
+| ↑ / ↓ | Playlist wählen (vorgewählt ist die zuletzt benutzte) |
+| Enter oder → | Einsortieren, weiter zum nächsten Track |
+| ⇧Enter | Einsortieren und offen bleiben (für eine zweite Playlist) |
+| ✓ + Enter | Liegen alle schon drin: wieder herausnehmen |
+| Esc oder ← | Zurück |
+
+Nach dem Einsortieren springt die Auswahl zum nächsten Track, und lief der Track gerade, spielt der nächste an
+(abschaltbar im Menü *Playlist*). Ideal mit der Ansicht *Nicht einsortiert*: Track hören, → oder ⌘-Taste, weiter.
+
+**Seitenleiste (←)**
+
+| Taste | Funktion |
+| --- | --- |
+| ↑ / ↓ | Ansicht oder Playlist wechseln |
+| → | Ordner aufklappen, sonst zurück in die Trackliste |
+| ← | Ordner zuklappen |
+| Enter, Esc, Tab | Zurück in die Trackliste |
+
+Schnelltasten vergeben: Rechtsklick auf eine Playlist → *Schnelltaste*.
+'''
+
+
+class KeysDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Tastatur'); self.resize(640, 720)
+        v = QVBoxLayout(self)
+        text = QTextBrowser(); text.setMarkdown(KEYS_HELP.replace('⌘', quick_text(1)[:-1]) if sys.platform != 'darwin' else KEYS_HELP)
+        v.addWidget(text, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close); bb.rejected.connect(self.reject); v.addWidget(bb)
+        bb.button(QDialogButtonBox.StandardButton.Close).setText('Schließen')
 
 
 class SortItem(QTableWidgetItem):
@@ -1039,6 +1585,7 @@ class MainWindow(QMainWindow):
         self.hot = {}
         self.loop, self.cue_hold = None, False
         self.upkeep_done = set()
+        self.undo_stack, self.last_sort_pid, self.sort_pop, self.backup_job = [], None, None, None
         self.setWindowTitle(f'SAPE {VERSION} — Standalone Player Engine')
         self.setAcceptDrops(True)
         self.build_ui(); self.build_menus()
@@ -1056,6 +1603,9 @@ class MainWindow(QMainWindow):
         self.refresh(first=True)
         self.restore()
         QTimer.singleShot(1500, self, self.fill_file_info)
+        # automatic backup: shortly after the start, then checked every hour (due after 24 h with changes)
+        self.backup_timer = QTimer(self); self.backup_timer.setInterval(3600 * 1000); self.backup_timer.timeout.connect(self.auto_backup)
+        self.backup_timer.start(); QTimer.singleShot(5000, self, self.auto_backup)
 
     def fill_file_info(self):
         """Quiet upkeep, one task after the other, each at most once per session: bitrates for
@@ -1106,6 +1656,8 @@ class MainWindow(QMainWindow):
         self.nav.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu); self.nav.customContextMenuRequested.connect(self.nav_menu)
         self.nav.tracksDropped.connect(self.add_to_playlist); self.nav.filesDropped.connect(self.import_paths)
         self.nav.playlistMoved.connect(self.move_playlist)
+        self.nav.leaveRequested.connect(self.focus_table); self.nav.activated.connect(self.nav_activated)
+        self.nav.currentItemChanged.connect(self.nav_current)
         self.building_nav = False
         self.nav.itemExpanded.connect(self.nav_toggled); self.nav.itemCollapsed.connect(self.nav_toggled)
         sv.addWidget(self.nav, 1)
@@ -1126,6 +1678,7 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         self.search = QLineEdit(objectName='search'); self.search.setPlaceholderText('⌕  Titel, Künstler, Genre, Tags, Tonart (8A), Ordner, Datum suchen …'); self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.search_changed); bar.addWidget(self.search, 1)
+        self.search.installEventFilter(self)      # ↓/Enter: into the list, Esc: clear
         self.sel_info = QLabel(); self.sel_info.setProperty('role', 'hint'); bar.addWidget(self.sel_info)
         mv.addLayout(bar)
         self.model = TrackModel(); self.proxy = TrackProxy(); self.proxy.setSourceModel(self.model)
@@ -1146,7 +1699,8 @@ class MainWindow(QMainWindow):
         hh.sortIndicatorChanged.connect(lambda *_: self.update_reorder())
         self.table.selectionModel().selectionChanged.connect(lambda *_: self.selection_changed())
         self.table.playRequested.connect(self.play_selected); self.table.playPause.connect(self.play_pause)
-        self.table.energyKey.connect(self.set_energy); self.table.removeRequested.connect(self.remove_selected)
+        self.table.removeRequested.connect(self.remove_selected)
+        self.table.navRequested.connect(self.focus_nav); self.table.sortRequested.connect(self.sort_popup)
         self.table.moveRequested.connect(self.move_selected); self.table.filesDropped.connect(self.import_paths)
         self.table.revealRequested.connect(self.reveal_selected)
         self.table.reorderDropped.connect(self.reorder_drop); self.table.jumpRequested.connect(self.jump)
@@ -1221,15 +1775,28 @@ class MainWindow(QMainWindow):
         m = mb.addMenu('Datei')
         act(m, 'Ordner importieren …', self.import_folder, 'Ctrl+O'); act(m, 'Dateien importieren …', self.import_files, 'Ctrl+Shift+O')
         m.addSeparator(); act(m, 'Export / USB synchronisieren …', lambda: self.export_dialog(), 'Ctrl+E')
+        act(m, 'Playlists als M3U exportieren …', lambda: self.m3u_dialog(), 'Ctrl+Shift+E')
         act(m, 'Stick / Dateien ansehen …', lambda: self.stick_dialog())
+        m.addSeparator(); act(m, 'Bibliothek jetzt sichern', lambda: self.backup_now())
+        act(m, 'Sicherungen …', self.backup_dialog)
         m.addSeparator(); q = act(m, 'SAPE beenden', self.close, 'Ctrl+Q'); q.setMenuRole(QAction.MenuRole.QuitRole)
         m = mb.addMenu('Bearbeiten')
+        self.undo_act = act(m, 'Rückgängig', self.undo, QKeySequence.StandardKey.Undo); self.undo_act.setEnabled(False)
+        m.addSeparator()
         act(m, 'Track bearbeiten …', self.edit_track, 'Ctrl+I'); act(m, 'Suchen', lambda: (self.search.setFocus(), self.search.selectAll()), 'Ctrl+F')
         act(m, 'Im Finder zeigen', self.reveal_selected, 'Ctrl+Shift+R')
+        en = m.addMenu('Energy  (E, dann 0–5)')
+        for n in range(6): en.addAction('●' * n + '○' * (5 - n) + f'   ({n})', lambda n=n: self.set_energy(n))
         m.addSeparator(); act(m, 'Aus Bibliothek entfernen …', self.delete_tracks)
         m = mb.addMenu('Playlist')
         act(m, 'Neue Playlist …', lambda: self.new_playlist(), 'Ctrl+N'); act(m, 'Neue Smart-Playlist …', lambda: self.new_playlist(smart=True), 'Ctrl+Shift+N')
-        m.addSeparator(); act(m, 'Playlists aus Ordnern anlegen …', self.playlists_from_folders)
+        m.addSeparator(); act(m, 'Auswahl einsortieren …  (→)', self.sort_popup)
+        self.quick_menu = m.addMenu('Sofort einsortieren (Schnelltasten)')
+        self.quick_menu.aboutToShow.connect(self.fill_quick_menu)
+        self.advance_act = act(m, 'Nach dem Einsortieren zum nächsten Track', lambda on: self.settings.setValue('sort/advance', on), checkable=True)
+        self.advance_act.setChecked(self.settings.value('sort/advance', True, bool))
+        m.addSeparator(); act(m, 'Sortierlogiken für den Export …', self.sort_logics_dialog)
+        act(m, 'Playlists aus Ordnern anlegen …', self.playlists_from_folders)
         m = mb.addMenu('Analyse')
         act(m, 'Auswahl analysieren …', self.analyze_selected, 'Ctrl+Shift+A'); act(m, 'Alle nicht analysierten analysieren', self.analyze_missing)
         m.addSeparator(); self.auto_act = act(m, 'Nach Import automatisch analysieren', lambda on: self.settings.setValue('analysis/auto', on), checkable=True)
@@ -1239,10 +1806,16 @@ class MainWindow(QMainWindow):
         act(m, 'Cue hier setzen', lambda: self.playing and self.set_cue(self.placed(self.deck.position())))
         act(m, 'Automatischen Cue nehmen', lambda: self.set_cue(None))
         m.addSeparator(); act(m, 'Zurück in den Loop / Loop verlassen  (L)', self.reloop)
-        act(m, '8 Beats zurück  (←)', lambda: self.jump(-8)); act(m, '8 Beats vor  (→)', lambda: self.jump(8))
+        act(m, '8 Beats zurück  (⇧←)', lambda: self.jump(-8)); act(m, '8 Beats vor  (⇧→)', lambda: self.jump(8))
         m = mb.addMenu('Hilfe')
+        act(m, 'Tastatur …', lambda: KeysDialog(self).exec())
         act(m, f'Änderungen (Version {VERSION}) …', lambda: self.show_changelog())
         about = act(m, 'Über SAPE …', self.about); about.setMenuRole(QAction.MenuRole.AboutRole)
+        # ⌘1–⌘9: straight into the playlist with that quick key; E then 0–5: energy (the digits alone are the hot cues)
+        for n in c.QUICK_KEYS:
+            QShortcut(QKeySequence(f'Ctrl+{n}'), self).activated.connect(lambda n=n: self.quick_sort(n))
+        for n in range(6):
+            QShortcut(QKeySequence(f'E, {n}'), self).activated.connect(lambda n=n: self.set_energy(n))
 
     def show_changelog(self, updated_from=None):
         dlg = getattr(self, 'changelog_dlg', None)
@@ -1355,9 +1928,12 @@ class MainWindow(QMainWindow):
             for p in self.playlists:
                 if p['parent_id'] != parent_id: continue
                 icon = '⌁  ' if p['smart'] else ('▤  ' if p['children'] else '▱  ')
-                it = QTreeWidgetItem([icon + p['name'], str(len(p['all_ids']))])
+                key = f"{quick_text(p['quick_key'])}   " if p.get('quick_key') and not p['smart'] else ''
+                it = QTreeWidgetItem([icon + p['name'], key + str(len(p['all_ids']))])
                 it.setData(0, TRACK_ROLE, ('playlist', p['id'], bool(p['smart'])))
                 tip = 'Smart-Playlist' if p['smart'] else 'Tracks hierher ziehen · Playlist auf eine andere ziehen zum Einsortieren'
+                if key: tip += f"\nSchnelltaste {key.strip()}: gewählte Tracks sofort hierher"
+                if key: it.setForeground(1, QColor(sape_theme.C['gold']))
                 if p['children']: tip = f"{p['path']}: {len(p['track_ids'])} eigene Tracks, zusammen mit den Unterplaylists {len(p['all_ids'])}\n" + tip
                 it.setToolTip(0, tip)
                 node.addChild(it); walk(p['id'], it)
@@ -1381,7 +1957,7 @@ class MainWindow(QMainWindow):
             it = QTreeWidgetItem(['   Kein USB-Laufwerk']); it.setFlags(Qt.ItemFlag.NoItemFlags); self.nav.addTopLevelItem(it)
         self.nav.expandAll()
         for it, open_ in folders: it.setExpanded(open_)
-        self.building_nav = False; self.select_nav()
+        self.building_nav = False; self.select_nav(); self.nav.restore_mark()
 
     def _nav_items(self):
         out, stack = [], [self.nav.invisibleRootItem()]
@@ -1427,7 +2003,11 @@ class MainWindow(QMainWindow):
 
     def update_stats(self):
         rows = [self.proxy.index(r, 0).data(TRACK_ROLE) for r in range(self.proxy.rowCount())]
-        self.stats.setText(f"{len(rows)} Tracks · {long_time(sum(t['duration'] or 0 for t in rows))} · {size_text(sum(t['bytes'] or 0 for t in rows))}")
+        text = f"{len(rows)} Tracks · {long_time(sum(t['duration'] or 0 for t in rows))} · {size_text(sum(t['bytes'] or 0 for t in rows))}"
+        if isinstance(self.view, int) and self.playlist(self.view):
+            order = c.effective_sort(self.db, self.view)
+            if order['keys']: text += f" · beim Export sortiert: {order['name']}"
+        self.stats.setText(text)
 
     def set_view(self, view):
         if view == self.view: return
@@ -1547,7 +2127,7 @@ class MainWindow(QMainWindow):
         # the stick's trash, but the user should still confirm it for every export.
         d = ExportDialog(self, self.db, self.playlists, self.volumes, target, preselect, mode=mode, replace=False)
         if not d.exec(): return
-        tgt, ids, conv = d.target.text().strip(), d.ids(), d.convert.isChecked()
+        tgt, ids, conv, order = d.target.text().strip(), d.ids(), d.convert.isChecked(), d.sort_override()
         vol = c.volume_for(tgt, self.volumes)
         if d.mode.currentData() == 'native':
             replace = d.existing_mode.currentData() == 'replace'
@@ -1556,11 +2136,11 @@ class MainWindow(QMainWindow):
             self.run_job('MCX8000-Export',
                          lambda db, pr, st: sape_mcx_export.export_native(db, tgt, ids, convert=conv,
                                                                          replace=replace, merge=merge,
-                                                                         progress=pr, stop=st),
+                                                                         progress=pr, stop=st, sort=order),
                          lambda r: self.report('MCX8000-Export abgeschlossen', r, eject=vol))
         else:
             self.settings.setValue('export/mode', 'portable')
-            self.run_job('Export', lambda db, pr, st: c.portable_export(db, tgt, ids, conv),
+            self.run_job('Export', lambda db, pr, st: c.portable_export(db, tgt, ids, conv, order),
                          lambda r: self.report('Export abgeschlossen', r, eject=vol))
 
     def stick_dialog(self, path=''):
@@ -1651,9 +2231,11 @@ class MainWindow(QMainWindow):
         if self.playing and self.playing['id'] in ids: self.playing = self.by_id[self.playing['id']]
 
     def add_to_playlist(self, pid, ids):
-        try: c.add_entries(self.db, pid, ids); self.db.commit()
+        try: added = c.add_entries(self.db, pid, ids); self.db.commit()
         except ValueError as e: self.message(str(e)); return
-        self.refresh(); self.message(f"{len(ids)} Track(s) → {self.playlist(pid)['name']}")
+        name = self.playlist(pid)['path']
+        self.push_undo(f'{len(added)} Track(s) in „{name}“', add=[(pid, added)])
+        self.refresh(); self.message(f"{len(ids)} Track(s) → {name}" + ('' if added else ' (waren schon drin)'))
 
     def remove_selected(self):
         p = self.playlist(self.view) if isinstance(self.view, int) else None
@@ -1661,8 +2243,11 @@ class MainWindow(QMainWindow):
         if not ids: return
         if not p or p['smart']: self.message('Entfernen aus Playlists. Aus der Bibliothek: Bearbeiten → Aus Bibliothek entfernen.'); return
         # in a playlist with sub-playlists the view shows all of them: remove from each, so the tracks really go
+        restore = []
         for pid in [p['id']] + c.playlist_descendants(self.db, p['id']):
-            if not self.playlist(pid)['smart']: c.remove_entries(self.db, pid, ids)
+            if not self.playlist(pid)['smart']:
+                restore.append((pid, c.entry_positions(self.db, pid, ids))); c.remove_entries(self.db, pid, ids)
+        self.push_undo(f'{len(ids)} Track(s) aus „{p["name"]}“ entfernt', restore=restore)
         self.refresh()
         self.message(f'{len(ids)} Track(s) aus „{p["name"]}“' + (' und ihren Unterplaylists' if p['children'] else '') + ' entfernt.')
 
@@ -1733,6 +2318,272 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, 'Playlist löschen', f'„{p["name"]}“ inklusive untergeordneter Playlists löschen?\nDie Tracks bleiben in der Bibliothek.') == QMessageBox.StandardButton.Yes:
             c.delete_playlist(self.db, pid); self.view = 'all'; self.refresh()
 
+    # ----- sorting tracks into playlists (keyboard) -----
+    def sort_state(self, ids):
+        """{playlist id: 'all' | 'some'}: how many of the tracks lie in it already (own entries)."""
+        ids, out = set(ids), {}
+        for p in self.playlists:
+            n = len(ids & set(p['track_ids']))
+            if n: out[p['id']] = 'all' if n == len(ids) else 'some'
+        return out
+
+    def sort_popup(self):
+        """→: choose the playlist for the selected tracks in a list that opens next to the row."""
+        ids = self.table.selected_ids()
+        if not ids: self.message('Erst Tracks wählen (↑/↓), dann → zum Einsortieren.'); return
+        if not any(not p['smart'] for p in self.playlists): self.message('Noch keine Playlist: im Einsortieren-Fenster einen Namen tippen legt eine an.')
+        t = self.by_id.get(ids[0], {})
+        title = t.get('title', '') if len(ids) == 1 else f'{len(ids)} Tracks'
+        pop = SortPopup(self, self.playlist_order(), self.sort_state(ids), title, self.last_sort_pid)
+        pop.ids = ids
+        pop.chosen.connect(lambda data, keep, pop=pop: self.popup_chosen(pop, data, keep))
+        r = self.table.row_of(ids[-1]) if self.table.current_track() is None else self.table.currentIndex().row()
+        rect = self.table.visualRect(self.proxy.index(r if r is not None else 0, COL['title']))
+        vp = self.table.viewport()
+        x = min(max(rect.right(), 220), vp.width() - 40)
+        self.sort_pop = pop
+        pop.show_at(vp.mapToGlobal(QPoint(x, rect.top())))
+
+    def popup_chosen(self, pop, data, keep):
+        if isinstance(data, tuple) and data[0] == 'new':
+            try: pid = c.create_playlist(self.db, data[1])
+            except ValueError as e: self.message(str(e)); return
+            self.refresh(); self.message(f'Playlist „{data[1]}“ angelegt.')
+        else: pid = data
+        self.last_sort_pid = pid
+        self.sort_into(pid, pop.ids, advance=not keep)
+        if keep and pop.isVisible(): pop.set_state(self.playlist_order(), self.sort_state(pop.ids))
+        elif not keep: self.table.setFocus()
+
+    def quick_sort(self, n):
+        pid = next((p['id'] for p in self.playlists if p.get('quick_key') == n and not p['smart']), None)
+        if pid is None:
+            self.message(f'{quick_text(n)} gehört noch keiner Playlist: Rechtsklick auf eine Playlist → Schnelltaste.'); return
+        self.last_sort_pid = pid
+        self.sort_into(pid)
+
+    def set_quick_key(self, pid, key):
+        try: c.set_quick_key(self.db, pid, key)
+        except ValueError as e: self.message(str(e)); return
+        self.refresh()
+        p = self.playlist(pid)
+        self.message(f'{quick_text(key)} sortiert jetzt in „{p["path"]}“ ein.' if key else f'„{p["path"]}“ hat keine Schnelltaste mehr.')
+
+    def fill_quick_menu(self):
+        m = self.quick_menu; m.clear()
+        keyed = sorted((p for p in self.playlists if p.get('quick_key') and not p['smart']), key=lambda p: p['quick_key'])
+        for p in keyed:
+            m.addAction(f"{quick_text(p['quick_key'])}   {p['path']}", lambda pid=p['id']: self.sort_into(pid))
+        if not keyed: m.addAction('Noch keine. Rechtsklick auf eine Playlist → Schnelltaste').setEnabled(False)
+
+    def next_after(self, ids):
+        """(track id, row) the selection moves to after sorting: the next row below the tracks, else the one above."""
+        rows = [self.proxy.index(r, 0).data(TRACK_ROLE)['id'] for r in range(self.proxy.rowCount())]
+        sel = set(ids); where = [i for i, t in enumerate(rows) if t in sel]
+        if not where: return None, None
+        after = [(t, i) for i, t in enumerate(rows) if i > max(where) and t not in sel]
+        before = [(t, i) for i, t in enumerate(rows) if i < min(where) and t not in sel]
+        return after[0] if after else before[-1] if before else (None, None)
+
+    def sort_into(self, pid, ids=None, advance=True):
+        """Sorts tracks into a playlist; if all of them are in it already, takes them out again.
+        After sorting in, the selection moves on to the next track (and plays it if the sorted one played)."""
+        ids = list(ids if ids is not None else self.table.selected_ids())
+        p = self.playlist(pid)
+        if not ids: self.message('Keine Tracks gewählt.'); return None
+        if not p or p['smart']: self.message('In eine Smart-Playlist lässt sich nichts einsortieren.'); return None
+        what = f"„{self.by_id[ids[0]]['title']}“" if len(ids) == 1 and ids[0] in self.by_id else f'{len(ids)} Tracks'
+        if all(i in p['track_ids'] for i in ids):
+            pairs = c.entry_positions(self.db, pid, ids); c.remove_entries(self.db, pid, ids)
+            self.push_undo(f'{what} aus „{p["path"]}“ genommen', restore=[(pid, pairs)])
+            self.refresh(); self.flash_nav(pid)
+            self.message(f'{what} aus „{p["path"]}“ genommen · ⌘Z holt es zurück'); return 'removed'
+        nxt, row = self.next_after(ids) if advance and self.advance_act.isChecked() else (None, None)
+        playing = bool(self.playing and self.playing['id'] in ids and self.deck.is_playing())
+        try: added = c.add_entries(self.db, pid, ids); self.db.commit()
+        except ValueError as e: self.message(str(e)); return None
+        self.push_undo(f'{what} in „{p["path"]}“', add=[(pid, added)])
+        self.refresh(); self.flash_nav(pid)
+        if nxt is not None or row is not None:
+            if not (nxt is not None and self.table.select_track(nxt)) and row is not None: self.table.select_row(row)
+            if playing: self.play_selected()
+        self.message(f'{what} → {p["path"]}' + ('' if added == ids else f' ({len(ids) - len(added)} waren schon drin)'))
+        return 'added'
+
+    def flash_nav(self, pid):
+        it = self.nav.item_for('playlist', pid)
+        if it is not None: self.nav.flash(it)
+
+    # ----- undo (sorting in, removing from playlists) -----
+    def push_undo(self, label, add=(), restore=()):
+        add = [(pid, list(x)) for pid, x in add if x]; restore = [(pid, list(x)) for pid, x in restore if x]
+        if not add and not restore: return
+        self.undo_stack.append({'label': label, 'add': add, 'restore': restore}); del self.undo_stack[:-50]
+        self.update_undo()
+
+    def update_undo(self):
+        u = self.undo_stack[-1] if self.undo_stack else None
+        self.undo_act.setEnabled(bool(u)); self.undo_act.setText('Rückgängig: ' + u['label'] if u else 'Rückgängig')
+
+    def undo(self):
+        if not self.undo_stack: self.message('Nichts rückgängig zu machen.'); return
+        u = self.undo_stack.pop()
+        try:
+            for pid, ids in u['add']: c.remove_entries(self.db, pid, ids)
+            for pid, pairs in u['restore']: c.restore_entries(self.db, pid, pairs)
+            self.message('Rückgängig: ' + u['label'])
+        except ValueError as e: self.message(f'Nicht rückgängig zu machen: {e}')
+        self.update_undo(); self.refresh()
+
+    # ----- keyboard between sidebar, search and list -----
+    def focus_nav(self):
+        self.select_nav(); self.nav.setFocus()
+
+    def focus_table(self):
+        self.table.setFocus()
+        if not self.table.selected_ids() and self.proxy.rowCount(): self.table.select_row(0)
+
+    def nav_current(self, item, _previous=None):
+        """Moving in the sidebar with the keyboard shows the view at once (devices open with Enter)."""
+        if self.building_nav or item is None or not self.nav.hasFocus(): return
+        d = item.data(0, TRACK_ROLE)
+        if d and d[0] in ('view', 'playlist'): self.set_view(d[1])
+
+    def nav_activated(self, info):
+        if info[0] == 'device': QTimer.singleShot(0, lambda: self.stick_dialog(info[1]))
+
+    def eventFilter(self, obj, e):
+        if obj is self.search and e.type() == QEvent.Type.KeyPress:
+            if e.key() in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Enter): self.focus_table(); return True
+            if e.key() == Qt.Key.Key_Escape: self.search.clear(); self.focus_table(); return True
+        return super().eventFilter(obj, e)
+
+    # ----- export order and M3U -----
+    def sample_tracks(self):
+        """Tracks of the current view, for previews of sort logics."""
+        return [self.proxy.index(r, 0).data(TRACK_ROLE) for r in range(self.proxy.rowCount())] or self.tracks
+
+    def sort_logics_dialog(self):
+        SortLogicsDialog(self, self.db, self.sample_tracks()).exec(); self.update_stats()
+
+    def export_sort_menu(self, menu, pid):
+        p = self.playlist(pid); current = p.get('export_sort')
+        def pick(value):
+            c.set_export_sort(self.db, pid, value); self.refresh()
+            self.message(f"„{p['path']}“ wird beim Export sortiert: {c.effective_sort(self.db, pid)['name']}")
+        options = []
+        if p['parent_id'] is not None:
+            options.append((f"Wie übergeordnet ({c.effective_sort(self.db, p['parent_id'])['name']})", None))
+            options.append((c.ORDER_NAME, 0))
+        else:
+            options.append((c.ORDER_NAME, None))
+            if current == 0: current = None
+        options += [(lg['name'], lg['id']) for lg in c.sort_logics(self.db)]
+        for label, value in options:
+            a = menu.addAction(label, lambda v=value: pick(v)); a.setCheckable(True); a.setChecked(value == current)
+        menu.addSeparator(); menu.addAction('Sortierlogiken bearbeiten …', self.sort_logics_dialog)
+
+    def m3u_dialog(self, preselect=None):
+        if not self.playlists: QMessageBox.information(self, 'M3U', 'Lege zuerst eine Playlist an.'); return
+        if preselect is None: preselect = [p['id'] for p in self.playlists]
+        d = M3UDialog(self, self.db, self.playlist_order(), self.settings, preselect)
+        if not d.exec(): return
+        v = d.values()
+        try: r = c.export_m3u(self.db, v['pids'], v['folder'], v['relative'], v['layout'], v['ext'], v['sort'])
+        except (ValueError, OSError) as e: QMessageBox.warning(self, 'M3U-Export', str(e)); return
+        box = QMessageBox(self); box.setWindowTitle('M3U-Export'); box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"{r['playlists']} Playlist(s) als M3U gespeichert")
+        lines = [f"Ziel: {r['path']}", f"Einträge: {r['entries']}", 'Pfade: ' + ('relativ zur Playlist-Datei' if v['relative'] else 'absolut')]
+        if r['replaced']: lines.append(f"Ersetzt: {r['replaced']} vorhandene Datei(en)")
+        if r['missing']: lines.append(f"Fehlende Dateien: {r['missing']} (stehen trotzdem drin)")
+        box.setInformativeText('\n'.join(lines))
+        show = box.addButton('Im Finder zeigen', QMessageBox.ButtonRole.ActionRole); box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is show: reveal(r['files'][0] if len(r['files']) == 1 else r['path'])
+        self.message(f"M3U: {r['playlists']} Playlist(s) → {r['path']}")
+
+    # ----- backups -----
+    def backup_folder(self):
+        custom = str(self.settings.value('backup/folder', '') or '')
+        return Path(custom).expanduser() if custom else sbk.default_folder(self.data_dir)
+
+    def backup_folders(self):
+        """Where backups are looked for: the chosen folder and the standard one (backups before an update land there)."""
+        return list(dict.fromkeys([self.backup_folder(), sbk.default_folder(self.data_dir)]))
+
+    def auto_backup(self):
+        if self.closed or self.backup_job or not self.settings.value('backup/auto', True, bool): return
+        if not sbk.due(self.dbpath, self.backup_folders()): return
+        folder = self.backup_folder()
+        job = Job(self.dbpath, 'Sicherung', lambda db, pr, st: sbk.create(db, folder, 'auto'), None); self.backup_job = job
+        def ok(path):
+            self.backup_job = None; job.wait()
+            gone = sbk.prune(folder, self.settings.value('backup/keep', sbk.DEFAULT_KEEP_AUTO, int))
+            if not self.job: self.message(f'Bibliothek automatisch gesichert ({Path(path).name}).' + (f' {len(gone)} alte Sicherung(en) entfernt.' if gone else ''))
+        def failed(error):
+            self.backup_job = None; job.wait(); self.message('Automatische Sicherung fehlgeschlagen: ' + error)
+        job.succeeded.connect(ok); job.failed.connect(failed); job.start()
+
+    def backup_now(self, path=None):
+        """Backup by hand into the backup folder, or to path ("save as"). Returns the file or None."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.db.commit()
+            out = sbk.save_as(self.db, path) if path else sbk.create(self.db, self.backup_folder(), 'manual')
+        except (sbk.BackupError, OSError, sqlite3.Error) as e:
+            QApplication.restoreOverrideCursor(); QMessageBox.warning(self, 'Sichern', f'Sicherung fehlgeschlagen: {e}'); return None
+        QApplication.restoreOverrideCursor()
+        self.message(f'Bibliothek gesichert: {out}')
+        return out
+
+    def backup_dialog(self):
+        BackupDialog(self).exec()
+
+    def busy(self):
+        return self.job or self.background or self.backup_job
+
+    def restore_backup(self, path, parent=None):
+        """Replaces the library by a backup, after a safety backup of the current state. True if done."""
+        parent = parent or self
+        if self.busy():
+            QMessageBox.information(parent, 'Wiederherstellen', 'Gerade läuft noch etwas im Hintergrund (Import, Analyse, Export oder Sicherung). Bitte kurz warten.'); return False
+        try: info = sbk.inspect(path)
+        except sbk.BackupError as e: QMessageBox.warning(parent, 'Wiederherstellen', str(e)); return False
+        b = sbk.parse(path)
+        when = b['time'].strftime('%d.%m.%Y um %H:%M') if b else Path(path).name
+        if not self.confirm_restore(parent, when, info): return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            safety = sbk.create(self.db, sbk.default_folder(self.data_dir), 'restore')
+            self.unload_player()
+            sbk.restore(self.db, path)
+            c.init(self.dbpath)                  # an older backup gets the tables and columns of this version
+        except (sbk.BackupError, OSError, sqlite3.Error) as e:
+            QApplication.restoreOverrideCursor(); QMessageBox.warning(parent, 'Wiederherstellen', f'Wiederherstellen fehlgeschlagen: {e}'); return False
+        QApplication.restoreOverrideCursor()
+        self.undo_stack.clear(); self.update_undo()
+        if isinstance(self.view, int): self.view = 'all'
+        self.refresh()
+        self.message(f'Bibliothek vom {when} wiederhergestellt. Der vorige Stand liegt in {safety.name}.')
+        return True
+
+    def confirm_restore(self, parent, when, info):
+        box = QMessageBox(parent); box.setIcon(QMessageBox.Icon.Question); box.setWindowTitle('Wiederherstellen')
+        box.setText(f'Bibliothek auf den Stand vom {when} zurücksetzen?')
+        box.setInformativeText(f"Die Sicherung enthält {info['tracks']} Tracks und {info['playlists']} Playlists. "
+                               f"Jetzt sind es {len(self.tracks)} Tracks und {len(self.playlists)} Playlists.\n\n"
+                               'Was seitdem geändert wurde, ist danach nicht mehr in der Bibliothek. Der jetzige Stand wird '
+                               'vorher gesichert („vor Wiederherstellen“) und lässt sich genauso zurückholen. Die Musikdateien bleiben unberührt.')
+        go = box.addButton('Wiederherstellen', QMessageBox.ButtonRole.AcceptRole); box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return box.clickedButton() is go
+
+    def unload_player(self):
+        self.deck.unload(); self.playing = None; self.wf = None; self.hot = {}; self.loop = None
+        self.now_title.setText('Kein Track geladen'); self.now_artist.setText('Doppelklick oder Enter zum Vorhören'); self.wave_info.setText('')
+        for w in (self.detail, self.overview): w.set_data(None, 0); w.set_hot_cues({}); w.set_loop(None, False)
+        self.tick()
+
     # ----- sidebar / context menus -----
     def nav_clicked(self, item):
         d = item.data(0, TRACK_ROLE)
@@ -1756,7 +2607,18 @@ class MainWindow(QMainWindow):
                 if q['smart'] or q['id'] in blocked: continue
                 a = mv.addAction('    ' * q['depth'] + q['name'], lambda q=q['id']: self.move_playlist(pid, q))
                 a.setEnabled(q['id'] != here['parent_id'])
+            if not d[2]:
+                qm = m.addMenu('Schnelltaste')
+                owners = {q['quick_key']: q for q in self.playlists if q.get('quick_key') and not q['smart']}
+                for n in c.QUICK_KEYS:
+                    other = owners.get(n)
+                    a = qm.addAction(quick_text(n) + (f'   ({other["name"]})' if other and other['id'] != pid else ''),
+                                     lambda n=n: self.set_quick_key(pid, n))
+                    a.setCheckable(True); a.setChecked(bool(other) and other['id'] == pid)
+                qm.addSeparator(); a = qm.addAction('Keine', lambda: self.set_quick_key(pid, None)); a.setEnabled(bool(here.get('quick_key')))
+            self.export_sort_menu(m.addMenu('Sortierung beim Export'), pid)
             m.addAction('Exportieren …', lambda: self.export_dialog(preselect=[pid]))
+            m.addAction('Als M3U exportieren …', lambda: self.m3u_dialog(preselect=[pid]))
             m.addSeparator(); m.addAction('Löschen …', lambda: self.delete_playlist(pid))
         elif d and d[0] == 'device':
             m.addAction('Stick / Dateien ansehen …', lambda: self.stick_dialog(d[1]))
@@ -1766,6 +2628,7 @@ class MainWindow(QMainWindow):
         else:
             m.addAction('Neue Playlist …', lambda: self.new_playlist(parent_id=0)); m.addAction('Neue Smart-Playlist …', lambda: self.new_playlist(smart=True, parent_id=0))
             m.addSeparator(); m.addAction('Playlists aus Ordnern anlegen …', self.playlists_from_folders)
+            if self.playlists: m.addAction('Alle Playlists als M3U exportieren …', lambda: self.m3u_dialog())
         m.exec(self.nav.viewport().mapToGlobal(pos))
 
     def table_menu(self, pos):
@@ -1774,6 +2637,7 @@ class MainWindow(QMainWindow):
         p = self.playlist(self.view) if isinstance(self.view, int) else None
         m = QMenu(self)
         m.addAction('Abspielen', self.play_selected); m.addAction('Bearbeiten …', self.edit_track)
+        m.addAction('Einsortieren …  (→)', self.sort_popup)
         a = m.addAction(f'Analysieren ({len(ids)}) …', lambda: self.analyze(ids)); a.setEnabled(an.available() and not self.job)
         sub = m.addMenu('Zu Playlist')
         for q in self.playlist_order():
@@ -2047,8 +2911,10 @@ class MainWindow(QMainWindow):
         self.time.setText(f'{fmt_time(pos, True)} / {fmt_time(dur)}')
 
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right) and not isinstance(QApplication.focusWidget(), QLineEdit):
-            return self.jump(-8 if e.key() == Qt.Key.Key_Left else 8)
+        if not isinstance(QApplication.focusWidget(), QLineEdit):
+            if e.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right) and e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                return self.jump(-8 if e.key() == Qt.Key.Key_Left else 8)
+            if e.key() == Qt.Key.Key_Space: return self.play_pause()      # e.g. while the sidebar has the focus
         super().keyPressEvent(e)
 
     # ----- window -----
@@ -2094,6 +2960,8 @@ class MainWindow(QMainWindow):
         s.setValue('win/header', self.table.horizontalHeader().saveState()); s.setValue('win/columns', ','.join(k for _, k, _ in COLUMNS))
         s.setValue('player/zoom', self.detail.window)
         if self.background: self.background.stop.set(); self.background.wait(10000)
+        if self.backup_job: self.backup_job.wait(60000)       # a backup is never cut off halfway
+        self.backup_timer.stop()
         self.deck.shutdown(); self.closed = True; self.db.close(); e.accept()
 
 
@@ -2125,8 +2993,10 @@ def run(dbpath, data_dir, smoke=False, screenshot=None, server_name=None, setup=
     if setup: setup(w)
     if smoke:
         def finish():
-            if screenshot: w.grab().save(str(screenshot))
-            print(f'SMOKE OK tracks={len(w.tracks)} analysis={an.available()} audio={w.player.isAvailable()}', flush=True)
-            w.close(); app.quit()
+            try:
+                if screenshot: w.grab().save(str(screenshot))
+                print(f"SMOKE OK tracks={len(w.tracks)} playlists={len(w.playlists)} analysis={an.available()} "
+                      f"audio={os.environ.get('SAPE_AUDIO') or 'device'}", flush=True)
+            finally: w.close(); app.quit()      # never hang, also if the check fails
         QTimer.singleShot(1200, finish)
     return app.exec()

@@ -1050,6 +1050,13 @@ def _merge_playlist_entries(existing_playlists: list[dict], playlist_rows: list[
                if int(track['id']) in row_to_plan]
         entry = by_name.get(name.casefold())
         if entry is not None:
+            if playlist.get('sorted'):
+                # sorted in SAPE: the playlist on the stick takes that order; tracks only the
+                # stick knows stay, at the end
+                own = list(dict.fromkeys(ids))
+                mine = set(own)
+                entry['track_ids'] = own + [x for x in entry['track_ids'] if x not in mine]
+                continue
             known = set(entry['track_ids'])
             for legacy_id in ids:
                 if legacy_id not in known:
@@ -1071,13 +1078,16 @@ def _merge_playlist_entries(existing_playlists: list[dict], playlist_rows: list[
 
 
 def export_native(db, target, playlist_ids, *, convert: bool = True, replace: bool = False,
-                  merge: bool = False, progress=None, stop=None) -> dict:
+                  merge: bool = False, progress=None, stop=None, sort=None) -> dict:
     """Export selected playlists as a native MCX8000 ``DENONDJ2`` library.
 
     With ``merge=True`` an existing library is kept and the selected tracks and
     playlists are added.  With ``replace=True`` the complete existing library is
     replaced (the old tree goes to the volume trash).  A target with an existing
     library requires one of the two modes.
+
+    ``sort``: order of the tracks in each playlist; None = as set for the playlist in SAPE
+    (``sape_core.effective_sort``), 0 = playlist order, else a sort logic id for all.
     """
     target = Path(target).expanduser()
     if not target.is_dir():
@@ -1114,9 +1124,11 @@ def export_native(db, target, playlist_ids, *, convert: bool = True, replace: bo
         playlist = db.execute('SELECT * FROM playlists WHERE id=?', (pid,)).fetchone()
         if not playlist:
             raise NativeExportError(f'Playlist {pid} existiert nicht.')
-        tracks = c.playlist_tracks(db, pid, deep=True)
+        tracks = c.ordered_tracks(db, pid, sort)
+        sorted_ = bool((c.effective_sort(db, pid) if sort is None else c._logic(db, sort))['keys'])
         # The MCX8000 knows flat playlists only: a sub-playlist is named by its path, "Techno - Raw".
-        playlist_rows.append({'id': pid, 'name': ' - '.join(c.playlist_path(db, pid)), 'tracks': tracks})
+        playlist_rows.append({'id': pid, 'name': ' - '.join(c.playlist_path(db, pid)), 'tracks': tracks,
+                              'sorted': sorted_})
         for track in tracks:
             all_tracks.setdefault(int(track['id']), track)
     if not all_tracks:

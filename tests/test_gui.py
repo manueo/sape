@@ -603,6 +603,215 @@ class Gui(unittest.TestCase):
         self.assertEqual(c.volume_for(Path(stick) / 'DENONDJ2' / 'x.wav', self.w.volumes), stick)
         self.assertIsNone(c.volume_for(str(stick) + '2', self.w.volumes))
 
+
+    # ----- 0.9: sorting with the keyboard, quick keys, drop marking, export order, M3U, backups -----
+    def sorting_setup(self):
+        a, b, x = self.music('a.wav', 'b.wav', 'x.wav')
+        techno = c.create_playlist(self.w.db, 'Techno'); raw = c.create_playlist(self.w.db, 'Raw', techno)
+        rock = c.create_playlist(self.w.db, 'Rock')
+        self.w.refresh(); self.w.resize(1300, 860); self.w.show(); self.w.activateWindow(); self.app.processEvents()
+        return a, b, x, techno, raw, rock
+
+    def key(self, widget, key, mod=None):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt
+        QTest.keyClick(widget, key, mod or Qt.KeyboardModifier.NoModifier); self.app.processEvents()
+
+    def test_sort_into_playlists_with_the_keyboard(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        self.w.set_view('unsorted'); self.w.focus_table()
+        first, second = [t['id'] for t in self.rows()][:2]
+        self.assertEqual(self.w.table.selected_ids(), [first])
+        self.key(self.w.table, Qt.Key.Key_Right)                      # →: the list of playlists opens
+        pop = self.w.sort_pop; self.assertTrue(pop.isVisible())
+        QTest.keyClicks(pop.filter, 'raw'); self.app.processEvents()
+        self.assertEqual(pop.list.count(), 1); self.assertIn('Techno › Raw', pop.list.item(0).text())
+        self.key(pop.filter, Qt.Key.Key_Return)                       # Enter: in, closed, on to the next track
+        self.assertFalse(pop.isVisible())
+        self.assertEqual(self.w.playlist(raw)['track_ids'], [first])
+        self.assertNotIn(first, [t['id'] for t in self.rows()])       # gone from "not sorted in"
+        self.assertEqual(self.w.table.selected_ids(), [second])
+        self.assertIs(self.w.nav.drop_target, self.w.nav.item_for('playlist', raw))   # the target lights up
+        # → then → again: the last used playlist is preselected
+        self.key(self.w.table, Qt.Key.Key_Right); pop = self.w.sort_pop
+        self.assertIn('Raw', pop.list.currentItem().text())
+        self.key(pop.filter, Qt.Key.Key_Right)
+        self.assertEqual(self.w.playlist(raw)['track_ids'], [first, second])
+        # ⇧Enter: in, and the list stays open for a second playlist
+        last = self.w.table.selected_ids()[0]
+        self.key(self.w.table, Qt.Key.Key_Right); pop = self.w.sort_pop
+        QTest.keyClicks(pop.filter, 'rock'); self.key(pop.filter, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        self.assertTrue(pop.isVisible()); self.assertIn('✓', pop.list.currentItem().text())
+        self.key(pop.filter, Qt.Key.Key_Escape); self.assertFalse(pop.isVisible())
+        self.assertEqual(self.w.playlist(rock)['track_ids'], [last])
+        # a playlist that has the tracks already: Enter takes them out again; ⌘Z puts them back
+        self.w.set_view(rock); self.w.focus_table()
+        self.key(self.w.table, Qt.Key.Key_Right); pop = self.w.sort_pop
+        self.assertIn('✓', pop.list.currentItem().text())
+        self.key(pop.filter, Qt.Key.Key_Return)
+        self.assertEqual(self.w.playlist(rock)['track_ids'], [])
+        self.w.undo(); self.assertEqual(self.w.playlist(rock)['track_ids'], [last])
+        self.w.undo(); self.assertEqual(self.w.playlist(rock)['track_ids'], [])          # the ⇧Enter before
+        # a new name makes a new playlist
+        self.w.set_view('all'); self.w.focus_table()
+        self.key(self.w.table, Qt.Key.Key_Right); pop = self.w.sort_pop
+        QTest.keyClicks(pop.filter, 'Hip Hop'); self.assertIn('Neue Playlist „Hip Hop“', pop.list.currentItem().text())
+        self.key(pop.filter, Qt.Key.Key_Return)
+        new = next(p for p in self.w.playlists if p['name'] == 'Hip Hop'); self.assertEqual(len(new['track_ids']), 1)
+        # ↑/↓ move in the list; ← in the empty filter goes back without changes
+        self.key(self.w.table, Qt.Key.Key_Right); pop = self.w.sort_pop
+        self.assertIn('Hip Hop', pop.list.currentItem().text())                         # the last used one
+        row = pop.list.currentRow(); self.key(pop.filter, Qt.Key.Key_Down); self.assertEqual(pop.list.currentRow(), row + 1)
+        self.key(pop.filter, Qt.Key.Key_Up); self.assertEqual(pop.list.currentRow(), row)
+        before = {p['id']: list(p['track_ids']) for p in self.w.playlists}
+        self.key(pop.filter, Qt.Key.Key_Left); self.assertFalse(pop.isVisible())
+        self.assertEqual({p['id']: list(p['track_ids']) for p in self.w.playlists}, before)
+        # the quick keys work inside the list as well
+        self.w.set_quick_key(rock, 7); self.w.focus_table(); sel = self.w.table.selected_ids()
+        self.key(self.w.table, Qt.Key.Key_Right); pop = self.w.sort_pop
+        self.key(pop.filter, Qt.Key.Key_7, Qt.KeyboardModifier.ControlModifier)
+        self.assertFalse(pop.isVisible()); self.assertEqual(self.w.playlist(rock)['track_ids'], sel)
+
+    def test_quick_keys_energy_keys_and_hot_cue_keys(self):
+        from PySide6.QtCore import Qt
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        self.w.set_quick_key(raw, 3)
+        item = self.w.nav.item_for('playlist', raw)
+        self.assertTrue(item.text(1).startswith(sape_gui.quick_text(3)))
+        self.w.set_view('all'); self.w.focus_table()
+        top, nxt = [t['id'] for t in self.rows()][:2]
+        self.key(self.w.table, Qt.Key.Key_3, Qt.KeyboardModifier.ControlModifier)      # ⌘3: in at once, no question
+        self.assertEqual(self.w.playlist(raw)['track_ids'], [top])
+        self.assertEqual(self.w.table.selected_ids(), [nxt])
+        self.key(self.w.table, Qt.Key.Key_5, Qt.KeyboardModifier.ControlModifier)      # no playlist has ⌘5
+        self.assertIn('gehört noch keiner Playlist', self.w.status_text.text())
+        self.key(self.w.table, Qt.Key.Key_E); self.key(self.w.table, Qt.Key.Key_4)    # E, 4: energy
+        self.assertEqual(self.w.by_id[nxt]['energy'], 4)
+        self.key(self.w.table, Qt.Key.Key_1)                                            # 1 alone: still hot cue 1
+        self.assertIn('Hot Cues', self.w.status_text.text())
+        self.assertEqual(self.w.by_id[nxt]['energy'], 4)
+        self.w.set_quick_key(rock, 3)                                                   # a key moves to the new playlist
+        self.assertIsNone(self.w.playlist(raw)['quick_key']); self.assertEqual(self.w.playlist(rock)['quick_key'], 3)
+
+    def test_sidebar_search_and_jumps_with_the_keyboard(self):
+        from PySide6.QtCore import Qt
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        jumps = []; self.w.jump = lambda beats: jumps.append(beats)
+        self.w.focus_table()
+        self.key(self.w.table, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)     # ⇧→ jumps, → would sort
+        self.key(self.w.table, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(jumps, [8, -8]); self.assertIsNone(self.w.sort_pop)
+        self.key(self.w.table, Qt.Key.Key_Left)                                          # ←: to the sidebar
+        self.assertIs(QApplication.focusWidget(), self.w.nav)
+        self.assertEqual(self.w.nav.currentItem().data(0, sape_gui.TRACK_ROLE)[1], 'all')
+        self.key(self.w.nav, Qt.Key.Key_Down)                                            # the view follows at once
+        self.assertEqual(self.w.view, 'recent')
+        for _ in range(4): self.key(self.w.nav, Qt.Key.Key_Down)
+        self.assertEqual(self.w.view, rock)                                              # the heading is skipped
+        self.key(self.w.nav, Qt.Key.Key_Down); self.assertEqual(self.w.view, techno)
+        self.key(self.w.nav, Qt.Key.Key_Left)                                            # closes the folder
+        self.assertFalse(self.w.nav.item_for('playlist', techno).isExpanded())
+        self.key(self.w.nav, Qt.Key.Key_Right)                                           # opens it again
+        self.assertTrue(self.w.nav.item_for('playlist', techno).isExpanded())
+        self.key(self.w.nav, Qt.Key.Key_Down); self.assertEqual(self.w.view, raw)
+        self.key(self.w.nav, Qt.Key.Key_Return)                                          # back into the list
+        self.assertIs(QApplication.focusWidget(), self.w.table)
+        self.w.search.setFocus(); self.w.search.setText('zzz'); self.app.processEvents()
+        self.key(self.w.search, Qt.Key.Key_Escape)                                       # Esc: search cleared, back in the list
+        self.assertEqual(self.w.search.text(), ''); self.assertIs(QApplication.focusWidget(), self.w.table)
+
+    def test_dragging_tracks_marks_the_target_playlist(self):
+        from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt
+        from PySide6.QtGui import QDragMoveEvent, QDropEvent
+        from sape_widgets import TRACK_MIME
+        import json
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        nav = self.w.nav
+        md = QMimeData(); md.setData(TRACK_MIME, json.dumps([a, b]).encode())
+        def at(item): return nav.visualItemRect(item).center()
+        def move(pos):
+            e = QDragMoveEvent(QPointF(pos), Qt.DropAction.CopyAction, md, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+            nav.dragMoveEvent(e); return e.isAccepted()
+        rock_item, all_item = nav.item_for('playlist', rock), nav.item_for('view', 'all')
+        self.assertTrue(move(at(rock_item))); self.assertIs(nav.drop_target, rock_item)
+        self.assertFalse(move(at(all_item))); self.assertIsNone(nav.drop_target)       # no playlist: nothing marked
+        techno_item = nav.item_for('playlist', techno); techno_item.setExpanded(False)
+        self.assertTrue(move(at(techno_item))); self.assertIs(nav.drop_target, techno_item)
+        self.run_for(nav.EXPAND_AFTER / 1000 + 0.2)
+        self.assertTrue(techno_item.isExpanded())                                        # a closed folder opens while hovering
+        raw_item = nav.item_for('playlist', raw)
+        self.assertTrue(move(at(raw_item)))
+        nav.grab()                                                                       # paints the mark without errors
+        nav.dropEvent(QDropEvent(QPointF(at(raw_item)), Qt.DropAction.CopyAction, md, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(self.w.playlist(raw)['track_ids'], [a, b])
+        self.assertIs(nav.drop_target, nav.item_for('playlist', raw))                   # still marked after the sidebar was rebuilt
+        self.run_for(nav.FLASH / 1000 + 0.2); self.assertIsNone(nav.drop_target)
+        self.w.undo(); self.assertEqual(self.w.playlist(raw)['track_ids'], [])         # a drop can be undone too
+
+    def test_export_dialog_sets_the_order_per_playlist(self):
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        d = sape_gui.ExportDialog(self.w, self.w.db, self.w.playlist_order(), [], preselect=[techno, raw])
+        boxes = {it.data(0, sape_gui.TRACK_ROLE): d.tree.itemWidget(it, 1) for it in sape_gui.tree_items(d.tree)}
+        bpm = next(lg['id'] for lg in c.sort_logics(self.w.db) if lg['name'] == 'BPM aufsteigend')
+        self.assertEqual(boxes[raw].currentText(), f'↳ {c.ORDER_NAME}')
+        boxes[techno].setCurrentIndex(boxes[techno].findData(bpm)); self.app.processEvents()
+        self.assertEqual(self.w.db.execute('SELECT export_sort FROM playlists WHERE id=?', (techno,)).fetchone()[0], bpm)
+        boxes = {it.data(0, sape_gui.TRACK_ROLE): d.tree.itemWidget(it, 1) for it in sape_gui.tree_items(d.tree)}
+        self.assertEqual(boxes[raw].currentText(), '↳ BPM aufsteigend')
+        self.assertIsNone(d.sort_override())
+        d.sort_all.setCurrentIndex(d.sort_all.findData(0))                                # one order for this export
+        self.assertEqual(d.sort_override(), 0); self.assertFalse(boxes[raw].isEnabled())
+        d.close()
+        self.w.refresh(); self.w.set_view(raw)
+        self.assertIn('beim Export sortiert: BPM aufsteigend', self.w.stats.text())
+
+    def test_m3u_export_from_the_window(self):
+        from unittest import mock
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        c.add_entries(self.w.db, raw, [a, b]); self.w.db.commit(); self.w.refresh()
+        out = self.root / 'm3u'
+        self.w.settings.setValue('m3u/folder', str(out))
+        d = sape_gui.M3UDialog(self.w, self.w.db, self.w.playlist_order(), self.w.settings, [raw])
+        self.assertIn('2 Einträge', d.plan.text()); self.assertIn('Techno - Raw.m3u', d.plan.text())
+        self.assertIn('wird angelegt', d.plan.text())
+        d.check_all(sape_gui.Qt.CheckState.Checked); self.assertIn('3 Datei(en)', d.plan.text())
+        d.close()
+        with mock.patch.object(sape_gui.M3UDialog, 'exec', lambda dlg: (dlg.check(), dlg.result())[1]), \
+             mock.patch.object(sape_gui.QMessageBox, 'exec', lambda box: 0):
+            self.w.m3u_dialog(preselect=[raw])
+        lines = (out / 'Techno - Raw.m3u').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[0], '#EXTM3U'); self.assertEqual(lines[2], '../music/a.wav')
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ['Techno - Raw.m3u'])
+
+    def test_backups_from_the_window(self):
+        import sape_backup as sbk
+        a, b, x, techno, raw, rock = self.sorting_setup()
+        made = self.w.backup_now()
+        self.assertEqual(sbk.parse(made)['kind'], 'manual')
+        d = sape_gui.BackupDialog(self.w); self.assertEqual(d.list.topLevelItemCount(), 1)
+        self.assertIn('3 Tracks · 3 Playlists', d.list.topLevelItem(0).text(3)); d.close()
+        self.w.delete_playlist = None
+        c.delete_playlist(self.w.db, techno); c.add_entries(self.w.db, rock, [a]); self.w.db.commit(); self.w.refresh()
+        self.w.sort_into(rock, [b])                                                       # something to undo
+        self.w.confirm_restore = lambda *args: False
+        self.assertFalse(self.w.restore_backup(made)); self.assertEqual(len(self.w.playlists), 1)
+        self.w.confirm_restore = lambda *args: True
+        self.assertTrue(self.w.restore_backup(made))
+        self.assertEqual(sorted(p['name'] for p in self.w.playlists), ['Raw', 'Rock', 'Techno'])
+        self.assertEqual(self.w.playlist(rock)['track_ids'], [])
+        self.assertFalse(self.w.undo_stack)
+        kinds = [x['kind'] for x in sbk.list_backups(*self.w.backup_folders())]
+        self.assertIn('restore', kinds)                                                   # the state before is kept
+        # automatic: once, then not again until a day has passed
+        self.w.auto_backup(); self.assertIsNone(self.w.backup_job)                        # a backup is only a moment old
+        for f in sbk.default_folder(self.data).iterdir(): f.unlink()
+        self.w.auto_backup(); self.assertIsNotNone(self.w.backup_job)
+        end = time.time() + 20
+        while self.w.backup_job and time.time() < end: self.app.processEvents(); time.sleep(0.01)
+        self.assertEqual([x['kind'] for x in sbk.list_backups(*self.w.backup_folders())], ['auto'])
+
     def test_instance_name_is_per_library(self):
         import app
         self.assertEqual(app.server_name(Path('/a')), app.server_name(Path('/a')))
