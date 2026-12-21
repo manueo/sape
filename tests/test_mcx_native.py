@@ -1,5 +1,5 @@
 """Tests for the native DENONDJ2 exporter (no Engine Prime required)."""
-import array, math, os, shutil, sys, tempfile, unittest, wave, zlib
+import array, math, os, shutil, struct, sys, tempfile, unittest, wave, zlib
 from unittest import mock
 from pathlib import Path
 
@@ -502,6 +502,104 @@ class EngineMergeTests(unittest.TestCase):
                          ('Merge New Track', 'Merge Artist', 'Merge Album', 'Test Genre',
                           '10A', 'Merge comment'))
         self.assertEqual(new_track['bpm_bucket'], 129)
+
+
+class LargeLibraryTests(unittest.TestCase):
+    """Tables beyond one page, laid out like Engine Prime 1.6.1 (1415-track reference, 2026-12-21)."""
+    @staticmethod
+    def plans(count, artists):
+        out = []
+        for i in range(1, count + 1):
+            artist = f'Artist {(i - 1) % artists:04d}'
+            directory = f'DENONDJ2/DDJ_MUSIC/A/{artist}/Album {i % 900:04d}/'
+            filename = f'Track {i:04d}.wav'
+            row = {'id': i, 'title': f'Title {i:04d}', 'artist': artist, 'album': f'Album {i % 900:04d}',
+                   'genre': 'Rock', 'notes': '', 'musical_key': '8A'}
+            out.append(native.TrackPlan(row=row, src=Path('/x'), conv=None, directory=directory, filename=filename,
+                                        rel=directory + filename, legacy_id=i, bpm_bucket=121, duration=200.0,
+                                        dur_field=100 + i % 300, date_packed=m.packed_date(native.date(2026, 12, 21))))
+        return out
+
+    @staticmethod
+    def build(plans):
+        masters, blobs = native._assign_masters(plans)
+        groups = native._group_tables(plans, masters)
+        sorts = {name: native._sort_records(name, plans, masters) for name in native.SORT_ORDER}
+        return native.build_egi_files(plans, blobs, groups, sorts, 1), groups
+
+    def read(self, egi):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'DENONDJ2' / 'egiWork'; folder.mkdir(parents=True)
+            for name, data in egi.items():
+                (folder / name).write_bytes(data)
+            return m.read_legacy_library(tmp)
+
+    @staticmethod
+    def page(data, index):
+        return data[index * native.PAGE_SIZE:(index + 1) * native.PAGE_SIZE]
+
+    def test_group_table_splits_like_engine_prime(self):
+        plans = self.plans(1415, 700)
+        egi, groups = self.build(plans)
+        root = self.page(egi['1.egi'], 25 + native.GROUP_ORDER.index('FNM_TBL'))
+        prev, nxt, tail, count = struct.unpack_from('<4I', root, 0)
+        self.assertEqual((prev, nxt, count), (0, 0, 2))
+        entries = [struct.unpack_from('<2I', root, 16 + 8 * i) for i in range(count)]
+        self.assertEqual([last for _, last in entries], [545, 1090])
+        leaves = [index for index, _ in entries] + [tail]
+        self.assertEqual([struct.unpack_from('<4I', self.page(egi['1.egi'], index), 0) for index in leaves],
+                         [(0, leaves[1], 0, 545), (leaves[0], leaves[2], 0, 545), (leaves[1], 0, 0, 325)])
+        lib = self.read(egi)
+        self.assertEqual([t['path'] for t in lib['tracks']], [p.rel for p in plans])
+        for name, rows in groups.items():
+            self.assertEqual([(r['value'], r['ids']) for r in lib['tables'][name]], rows, name)
+
+    def test_682_records_stay_on_one_page(self):
+        for count, tail_expected in ((682, False), (683, True)):
+            egi, _ = self.build(self.plans(count, 300))
+            root = self.page(egi['1.egi'], 25 + native.GROUP_ORDER.index('FNM_TBL'))
+            self.assertEqual(bool(struct.unpack_from('<I', root, 8)[0]), tail_expected, count)
+            self.assertEqual(len(self.read(egi)['tracks']), count)
+
+    def test_overflow_continues_on_a_second_page(self):
+        egi, groups = self.build(self.plans(1200, 400))       # 400 artists with 3 tracks: 400 slots
+        two, block = egi['2.egi'], 1 + 3 * native.GROUP_ORDER.index('ART_TBL')
+        _, _, last, count = struct.unpack_from('<4I', self.page(two, block + 1), 0)
+        self.assertEqual(count, 4)
+        chain = [last]
+        while struct.unpack_from('<I', self.page(two, chain[-1]), 4)[0]:
+            chain.append(struct.unpack_from('<I', self.page(two, chain[-1]), 4)[0])
+        self.assertEqual((len(chain), chain[-1]), (4, block + 2))
+        # 400 - 3 * 126 = 22 used slots on the last page, 104 free ones: size class 65-128 at 0x50
+        self.assertEqual(struct.unpack_from('<IHH', self.page(two, block + 1), 0x50), (last, 23, 104))
+        self.assertEqual(struct.unpack_from('<I', egi['0.egi'], 0x88)[0], len(two) // native.PAGE_SIZE - 1)
+        art = self.read(egi)['tables']['ART_TBL']
+        self.assertEqual([(r['value'], r['ids']) for r in art], groups['ART_TBL'])
+
+    def test_free_ranges_use_the_size_class_of_engine_prime(self):
+        # (free slots, offset in the system page) as seen in Engine Prime exports
+        for free, offset in ((1, 0x18), (3, 0x28), (5, 0x30), (8, 0x30), (9, 0x38), (24, 0x40), (30, 0x40),
+                             (36, 0x48), (64, 0x48), (118, 0x50), (126, 0x50)):
+            overflow = native._Overflow(3, native._PageAllocator(115)); out = {}
+            for i in range(126 - free):
+                overflow.add([i + 1])
+            overflow.write(2, out)
+            self.assertEqual(struct.unpack_from('<IHH', out[2], offset), (3, 127 - free, free), free)
+            self.assertEqual(sum(1 for b in out[2][16:] if b), 3, free)
+
+    def test_free_ranges_of_the_same_class_are_chained(self):
+        overflow = native._Overflow(3, native._PageAllocator(115)); out = {}
+        big = list(range(1, 2000))                             # 63 slots, capacity 81: 45 free ones per page
+        self.assertEqual([overflow.add(big)[0], overflow.add(big)[0]], [3, 115])
+        self.assertEqual(overflow.add([7]), (3, 82 | 1 << 16))  # small lists still fill the first page
+        overflow.write(2, out)
+        self.assertEqual(struct.unpack_from('<IHH', out[2], 0x48), (115, 82, 45))
+        at = 8 + native.SLOT_SIZE * 81
+        self.assertEqual((out[115][at], struct.unpack_from('<IHH', out[115], at + 1)), (0x66, (3, 83, 44)))
+
+    def test_too_many_tracks_are_named_in_the_message(self):
+        with self.assertRaisesRegex(native.NativeExportError, '2047 Tracks .* höchstens 2046'):
+            self.build(self.plans(2047, 700))
 
 
 class BigEgiWriterTests(unittest.TestCase):

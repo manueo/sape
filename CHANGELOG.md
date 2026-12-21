@@ -2,6 +2,14 @@
 
 Die neueste Version steht oben. In der App: Klick auf die Versionsnummer oben links oder *Hilfe → Änderungen*.
 
+## 0.9.1 · 21.12.2026
+
+**Große Bibliotheken auf dem MCX8000-Stick**
+- Der native Export schafft jetzt bis zu **2046 Tracks** pro Stick. Bisher brach er bei mehr als 682 Tracks, Ordnern, Künstlern oder Alben ab („Gruppentabelle hat 933 Records (Maximum 682)“), ebenso bei zu vielen Tracks mit gleicher Dauer, gleichem Künstler usw. SAPE verteilt große Tabellen nun auf mehrere Seiten, genau wie Engine Prime 1.6.1 (verglichen mit einem Export von 1415 Tracks). Am Gerät noch nicht getestet.
+- Sind es mehr als 2046 Tracks, sagt die Meldung das direkt, bevor etwas auf den Stick geschrieben wird.
+- Die Stick-Ansicht und das Ergänzen lesen jetzt auch so große Bibliotheken, die Engine Prime geschrieben hat.
+- Behoben: Das Verzeichnis freier Plätze in `2.egi` war bei fast vollen Tabellen falsch einsortiert.
+
 ## 0.9.0 · 20.12.2026
 
 **Einsortieren mit der Tastatur**

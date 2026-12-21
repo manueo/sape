@@ -35,7 +35,10 @@ PAGE_SIZE = 16384
 SLOT_SIZE = 129
 SLOTS_PER_PAGE = 126
 POOL_CAPACITY = PAGE_SIZE - 8
-BASE_PAGES = 70                      # 0..69 fixed, dynamic sort leaves start at 70
+BASE_PAGES = 70                      # 0..69 fixed, dynamic leaves start at 70
+GROUP_RECORDS_PER_PAGE = 682         # 24-byte records on one 1.egi page
+GROUP_RECORDS_SPLIT = 545            # Engine Prime leaves 80 % on a page it splits
+MAX_TRACKS = 2046                    # one pointer page per master table
 DENONDJ2 = 'DENONDJ2'
 DDJ_MUSIC = 'DENONDJ2/DDJ_MUSIC/'
 
@@ -461,66 +464,118 @@ def _group_entries(entries: list[tuple[str, int]], case_insensitive: bool,
     return records
 
 
+class _PageAllocator:
+    def __init__(self, start: int = BASE_PAGES):
+        self.next = start
+
+    def allocate(self) -> int:
+        value = self.next
+        self.next += 1
+        return value
+
+
 class _Overflow:
-    """Slot allocator for one 2.egi leaf page."""
+    """Slot allocator for the overflow lists of one 2.egi table block.
 
-    def __init__(self, leaf_index: int):
-        self.leaf_index = leaf_index
-        self.lists: list[tuple[int, list[int]]] = []
-        self.used = 0
+    A block has one fixed leaf page.  When its 126 slots are used up, Engine Prime
+    1.6.1 appends further leaf pages behind the fixed blocks, each pointing back to
+    the previous one (1415-track reference, ART_TBL: pages 15 and 233).
+    """
 
-    def add(self, ident: int, ids: list[int]) -> tuple[int, int]:
+    def __init__(self, leaf_index: int, allocator: _PageAllocator):
+        self.allocator = allocator
+        self.pages = [leaf_index]
+        self.used = [0]
+        self.lists: list[list[tuple[int, list[int]]]] = [[]]
+
+    def add(self, ids: list[int]) -> tuple[int, int]:
+        """Store one list; returns (page index, slot | capacity << 16) for the record."""
         if not ids:
             return 0, 0
         needed = math.ceil((1 + 4 * len(ids)) / SLOT_SIZE)
         capacity = 1
         while capacity < needed:
             capacity *= 3
-        start = self.used + 1
-        if start + capacity - 1 > SLOTS_PER_PAGE:
+        if capacity > SLOTS_PER_PAGE:
             raise NativeExportError(
-                f'2.egi-Seite {self.leaf_index}: {needed} Slots passen nicht mehr in die 126 Slots '
-                f'(belegt bis {self.used}). Bitte weniger Tracks exportieren.')
-        meta = start | (capacity << 16)
-        self.lists.append((start, list(ids)))
-        self.used += capacity
-        return self.leaf_index, meta
+                f'{len(ids) + 2} Tracks mit demselben Wert passen nicht auf eine 2.egi-Seite. '
+                'Bitte weniger Tracks exportieren.')
+        for at, used in enumerate(self.used):
+            if used + capacity <= SLOTS_PER_PAGE:
+                break
+        else:
+            at = len(self.pages)
+            self.pages.append(self.allocator.allocate())
+            self.used.append(0)
+            self.lists.append([])
+        start = self.used[at] + 1
+        self.lists[at].append((start, list(ids)))
+        self.used[at] += capacity
+        return self.pages[at], start | (capacity << 16)
 
-    def leaf_page(self) -> bytes:
-        page = bytearray(PAGE_SIZE)
-        struct.pack_into('<II', page, 0, 0x00754321, 0)   # leaf magic + prev/next
-        for start, ids in self.lists:
-            offset = 8 + SLOT_SIZE * (start - 1)
-            page[offset] = 0x75
-            struct.pack_into(f'<{len(ids)}I', page, offset + 1, *ids)
-        if self.used < SLOTS_PER_PAGE:
-            page[8 + SLOT_SIZE * self.used] = 0x66
-        return bytes(page)
+    def write(self, system_index: int, out: dict[int, bytes]) -> None:
+        """Write the system page and all leaf pages into ``out``.
 
-    def system_page(self, system_index: int) -> bytes:
-        page = bytearray(PAGE_SIZE)
-        self_file_page = system_index + 1
-        struct.pack_into('<IIII', page, 0, 0x00812222, 0x0007007E, self_file_page, 1)
-        next_free = self.used + 1
-        free_count = SLOTS_PER_PAGE - self.used
-        offset = 0x50 if next_free <= 64 else 0x48
-        struct.pack_into('<IHH', page, offset, self_file_page, next_free, free_count)
-        return bytes(page)
+        The system page lists the free slot ranges by size: range lengths 1, 2, 3-4,
+        5-8, 9-16 ... 65-128 have one list head each from 0x18 on.  Further ranges of the
+        same size class are chained through the free range itself, behind its 0x66 marker.
+        """
+        leaves = []
+        for i, lists in enumerate(self.lists):
+            page = bytearray(PAGE_SIZE)
+            struct.pack_into('<II', page, 0, 0x00754321, self.pages[i - 1] if i else 0)
+            for start, ids in lists:
+                offset = 8 + SLOT_SIZE * (start - 1)
+                page[offset] = 0x75
+                struct.pack_into(f'<{len(ids)}I', page, offset + 1, *ids)
+            leaves.append(page)
+        system = bytearray(PAGE_SIZE)
+        struct.pack_into('<IIII', system, 0, 0x00812222, 0x0007007E, self.pages[-1], len(self.pages))
+        for index, page, used in zip(self.pages, leaves, self.used):
+            free = SLOTS_PER_PAGE - used
+            if not free:
+                continue
+            head = 0x18 + 8 * (free - 1).bit_length()
+            offset = 8 + SLOT_SIZE * used
+            page[offset] = 0x66
+            page[offset + 1:offset + 9] = system[head:head + 8]
+            struct.pack_into('<IHH', system, head, index, used + 1, free)
+        out[system_index] = bytes(system)
+        out.update((index, bytes(page)) for index, page in zip(self.pages, leaves))
 
 
-def _group_page(records: list[tuple[int, list[int]]], overflow: _Overflow) -> bytes:
-    page = bytearray(PAGE_SIZE)
-    count = len(records)
-    if 16 + 24 * count > PAGE_SIZE:
-        raise NativeExportError(f'Gruppentabelle hat {count} Records (Maximum 682).')
-    struct.pack_into('<I', page, 12, count)
-    for i, (value, ids) in enumerate(records):
-        matches = len(ids)
-        overflow_ref, meta = overflow.add(value, ids[2:]) if matches > 2 else (0, 0)
-        first = ids[0] if matches >= 1 else 0
-        second = ids[1] if matches >= 2 else 0
-        struct.pack_into('<6I', page, 16 + 24 * i, matches, overflow_ref, meta, first, second, value)
-    return bytes(page)
+def _group_pages(records: list[tuple[int, list[int]]], fixed_index: int, pages: dict[int, bytes],
+                 allocator: _PageAllocator, overflow: _Overflow) -> None:
+    """Write one ``*_TBL``: a single page of up to 682 records, else a root page with leaves.
+
+    Root entries are ``(leaf page index, last value)`` for every leaf but the last, which is
+    the tail in the header.  Engine Prime splits a full page after 545 records (80 %).
+    """
+    built = []
+    for value, ids in records:
+        overflow_ref, meta = overflow.add(ids[2:])
+        first = ids[0] if ids else 0
+        second = ids[1] if len(ids) > 1 else 0
+        built.append(struct.pack('<6I', len(ids), overflow_ref, meta, first, second, value))
+
+    def page(rows: list[bytes], *header: int) -> bytes:
+        data = struct.pack('<4I', *header, len(rows)) + b''.join(rows)
+        return data + b'\0' * (PAGE_SIZE - len(data))
+
+    if len(built) <= GROUP_RECORDS_PER_PAGE:
+        pages[fixed_index] = page(built, 0, 0, 0)
+        return
+    bounds = [0]
+    while len(built) - bounds[-1] > GROUP_RECORDS_PER_PAGE:
+        bounds.append(bounds[-1] + GROUP_RECORDS_SPLIT)
+    indices = [allocator.allocate() for _ in bounds]
+    ends = bounds[1:] + [len(built)]
+    for i, (index, start, end) in enumerate(zip(indices, bounds, ends)):
+        prev = indices[i - 1] if i else 0
+        nxt = indices[i + 1] if i + 1 < len(indices) else 0
+        pages[index] = page(built[start:end], prev, nxt, 0)
+    root = [struct.pack('<2I', index, records[end - 1][0]) for index, end in zip(indices[:-1], ends)]
+    pages[fixed_index] = page(root, 0, 0, indices[-1])
 
 
 def _sort_record_bytes(key: str, ids: list[int], overflow_ref: int, meta: int) -> bytes:
@@ -534,22 +589,12 @@ def _sort_record_bytes(key: str, ids: list[int], overflow_ref: int, meta: int) -
     return struct.pack('<H5I', size, matches, overflow_ref, meta, first, second) + text
 
 
-class _PageAllocator:
-    def __init__(self, start: int = BASE_PAGES):
-        self.next = start
-
-    def allocate(self) -> int:
-        value = self.next
-        self.next += 1
-        return value
-
-
 def _sort_pages(records: list[dict], fixed_index: int, pages: dict[int, bytes],
                 allocator: _PageAllocator, overflow: _Overflow) -> None:
     built: list[tuple[str, bytes]] = []
     for record in records:
         ids = record['ids']
-        overflow_ref, meta = overflow.add(0, ids[2:]) if len(ids) > 2 else (0, 0)
+        overflow_ref, meta = overflow.add(ids[2:])
         built.append((record['key'], _sort_record_bytes(record['key'], ids, overflow_ref, meta)))
     total = 16 + sum(len(data) for _, data in built)
     if total <= PAGE_SIZE:
@@ -698,6 +743,10 @@ def build_egi_files(plans: list[TrackPlan],
     """Build 0.egi..3.egi from the normalized export data."""
     if not plans:
         raise NativeExportError('Keine Tracks für den Export.')
+    if len(plans) > MAX_TRACKS:
+        raise NativeExportError(
+            f'{len(plans)} Tracks sind zu viel für eine MCX8000-Bibliothek: Pro Stick gehen höchstens '
+            f'{MAX_TRACKS}, bereits vorhandene mitgezählt. Bitte auf mehrere Sticks verteilen.')
     if playlist_count < 0:
         raise NativeExportError('Ungültige Playlistanzahl.')
     if playlist_count > 2046:
@@ -733,30 +782,24 @@ def build_egi_files(plans: list[TrackPlan],
 
     pages1: dict[int, bytes] = {0: TEMPLATES['1.egi'][0]}
     next_page = _PageAllocator()
-    group_alloc: dict[str, _Overflow] = {}
-    sort_alloc: dict[str, _Overflow] = {}
+    next_leaf = _PageAllocator(115)     # 2.egi: behind the 37 table blocks and the info block
 
     for pos, name in enumerate(GROUP_ORDER):
-        overflow = _Overflow(3 + 3 * pos)
-        group_alloc[name] = overflow
-        pages1[25 + pos] = _group_page(group_tables[name], overflow)
-        two_pages[2 + 3 * pos] = overflow.system_page(2 + 3 * pos)
-        two_pages[3 + 3 * pos] = overflow.leaf_page()
+        overflow = _Overflow(3 + 3 * pos, next_leaf)
+        _group_pages(group_tables[name], 25 + pos, pages1, next_page, overflow)
+        overflow.write(2 + 3 * pos, two_pages)
 
     for pos, name in enumerate(SORT_ORDER):
-        overflow = _Overflow(51 + 3 * pos)
-        sort_alloc[name] = overflow
+        overflow = _Overflow(51 + 3 * pos, next_leaf)
         if name == 'GNR_UNQ_USR_SRT':
             # This table is the fixed standard genre tree in 1.egi pages 61..63.
-            two_pages[50 + 3 * pos] = overflow.system_page(50 + 3 * pos)
-            two_pages[51 + 3 * pos] = overflow.leaf_page()
+            overflow.write(50 + 3 * pos, two_pages)
             pages1[61] = TEMPLATES['1.egi'][61]
             pages1[62] = TEMPLATES['1.egi'][62]
             pages1[63] = TEMPLATES['1.egi'][63]
             continue
         _sort_pages(sort_records[name], 41 + pos, pages1, next_page, overflow)
-        two_pages[50 + 3 * pos] = overflow.system_page(50 + 3 * pos)
-        two_pages[51 + 3 * pos] = overflow.leaf_page()
+        overflow.write(50 + 3 * pos, two_pages)
 
     # Standard Ngram tree: empty root plus two empty leaves.  The search index
     # itself is not generated; the page numbers match the Engine layout.

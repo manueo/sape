@@ -37,7 +37,7 @@ Bereits ausreichend verstanden:
 - `.dpl`: Playlist-Reihenfolge und Prüfsumme vollständig verstanden.
 - `.mmp`: Container, Cues, Hot Cues, BPM, Beatgrid, Dauer und Farbwellenform weitgehend verstanden.
 - moderne Engine-Prime-SQLite-Daten: relevante Tabellen und Performance-BLOBs verstanden.
-- `.egi`: Seitenformat, Katalog, Master-/Gruppentabellen, Stringpools, mehrseitige Textbäume, Seitenketten und Overflow-Slots sind weitgehend verstanden; der Reader rekonstruiert den 7-Track- und den 616-Track-Export.
+- `.egi`: Seitenformat, Katalog, Master-/Gruppentabellen, Stringpools, mehrseitige Textbäume, Seitenketten und Overflow-Slots sind weitgehend verstanden; der Reader rekonstruiert den 7-Track-, den 616-Track- und den 1415-Track-Export.
 - nativer Writer: `0.egi`–`3.egi`, `.dpl`, `.mmp` und die SAPE-Analyseabbildung sind implementiert und werden gegen den Reader/die 616-Track-Referenz geprüft.
 
 Noch offen:
@@ -45,7 +45,7 @@ Noch offen:
 - Semantik von `4.egi` und der Such-/Ngram-Indizes (`1.egi` Index 64ff., Info-Leafseiten in `2.egi`);
 - Erzeugung des Ngram-Suchindex und von `4.egi`;
 - exakte Erzeugungslogik des einfarbigen `WAVE`-Blocks im `.mmp` (derzeit Mittelwert der drei SAPE-Bänder);
-- Verhalten jenseits der belegten Kapazitäten (>2046 Pointer-Einträge je Mastertabelle, >126 Overflow-Slots, >682 Gruppenrecords) und für Crates/Smart-Playlists/Dubletten;
+- Verhalten bei mehr als 2046 Pointer-Einträgen je Mastertabelle und für Crates/Smart-Playlists/Dubletten;
 - Verifikation des nativen Exports auf einem echten MCX8000;
 - warum fünf Tracks der zweiten Playlist nur in `Engine Library/Music` liegen und nicht im Legacy-Export.
 
@@ -655,7 +655,7 @@ Die Tabellensemantik ist damit:
 | `ALB_TBL` | Album-Master-ID |
 | `BPM_TBL` | BPM-Bucket |
 | `PBC_TBL` | wahrscheinlich Play Count; im Test Default 1 |
-| `RYR_TBL` | wahrscheinlich Release Year; im Test Default 1 |
+| `RYR_TBL` | Erscheinungsjahr + 1; 1 = unbekannt |
 | `DAD_TBL` | gepacktes Datum |
 | `DRT_TBL` | Tracklänge + 1 |
 | `TRN_TBL` | `playOrder + 1` |
@@ -809,11 +809,11 @@ Bestätigte bzw. wahrscheinliche Feldzuordnung:
 | 5 | Key-Master-ID | bestätigt |
 | 6 | BPM-Bucket | bestätigt; siehe Formel unten |
 | 7 | `PBC`-/Play-Count-Wert | strukturell zugeordnet; im Test immer 1 |
-| 8 | `RYR`-/Release-Year-Wert | strukturell zugeordnet; im Test immer 1 |
+| 8 | `RYR`: Erscheinungsjahr + 1 | bestätigt (1415-Track-Referenz) |
 | 9 | `DAD`-/Date-Added-Wert, Kalenderdatum gepackt (siehe unten) | bestätigt |
 | 10 | Tracklänge + 1 | bestätigt |
 | 11 | `playOrder + 1` | bestätigt |
-| 12 | `BTR`-Wert, vermutlich Bitrate-Kategorie/-ID | strukturell zugeordnet; im Test immer 1 |
+| 12 | `BTR`-Wert, nicht die Bitrate | strukturell zugeordnet; bisher immer 1 |
 | 13 | Label-Master-ID | strukturell zugeordnet; im Test immer 1 |
 | 14 | Legacy-Track-ID | bestätigt |
 
@@ -1125,12 +1125,36 @@ Die 146 Leafseiten sind nicht Teil der Tabellen-Overflows; sie enthalten kompakt
 
 Für die Overflow-Listen der Gruppentabellen und der alten Text-Records gilt nun ein Slotformat:
 
-- Pro Tabelle gibt es weiterhin eine Overflow-Leafseite; `overflow_ref` ist ihr 0-basierter Seitenindex.
+- Pro Tabelle gibt es hier eine Overflow-Leafseite; `overflow_ref` ist ihr 0-basierter Seitenindex. Sind ihre 126 Slots voll, kommen weitere Seiten dazu (siehe „Referenz mit 1415 Tracks“).
 - Die Seite beginnt bei Offset 8 mit einem Array von 129-Byte-Slots. Ein Slot enthält 1 Markerbyte (`0x75`) und bis zu 32 unaligned `uint32_le` Track-IDs.
-- `overflow_meta` (32 Bit): niederes 16-Bit = 1-basierter Slotindex des Listenanfangs; hohes 16-Bit = kleinste Dreierpotenz (1, 3, 9, 27) ≥ Anzahl benötigter Slots. Eine Liste, die mehr als 32 IDs enthält, läuft kontinuierlich über weitere Slots; der Marker `0x75` steht nur am Listenanfang.
+- `overflow_meta` (32 Bit): niederes 16-Bit = 1-basierter Slotindex des Listenanfangs; hohes 16-Bit = kleinste Dreierpotenz (1, 3, 9, 27, 81) ≥ Anzahl benötigter Slots. Eine Liste, die mehr als 32 IDs enthält, läuft kontinuierlich über weitere Slots; der Marker `0x75` steht nur am Listenanfang.
 - `0x66` an Offset 8 kennzeichnet weiterhin eine Seite ohne Overflow-Liste.
 
 Beispiel `PBC_TBL`: Record `(616, 24, 0x1b000e, 1, 2, 1)` hat 614 Rest-IDs (20 Slots nötig), startet in Slot 14 und belegt 27 Slots (Kapazitätsklasse). Die IDs 1..616 werden korrekt gelesen. Die Regel für das hohe 16-Bit wurde an allen Overflow-Records von Gruppentabellen und Texttabellen geprüft.
+
+### Referenz mit 1415 Tracks: große Gruppentabellen, mehrere Overflow-Seiten, Freilisten
+
+Stand 2026-12-21, Engine Prime 1.6.1, Playlist `sapetest` mit 1415 kurzen MP3s (694 Künstler, 950 Alben, 1078 Ordner, Jahr/Tracknummer/Label bekannt). Seiten: `0.egi` 4, `1.egi` 737, `2.egi` 322, `3.egi` 39, `4.egi` 31.
+
+**Gruppentabellen (`*_TBL`) mit mehr als 682 Records** bekommen wie die Texttabellen eine Wurzelseite; sie bleibt auf dem Katalogindex 25–40:
+
+```text
+Wurzel:  u32 0, u32 0, u32 tail_leaf_index, u32 count
+         count × (u32 leaf_index, u32 last_value)      # alle Leaves außer dem letzten
+Leaf:    u32 prev, u32 next, u32 0, u32 count, count × 24-Byte-Record
+```
+
+Eine volle Seite wird nach 545 Records (80 %) geteilt, das letzte Leaf fasst bis zu 682: `FNM_TBL` 545/545/325, `PTH_TBL` 545/533, `ALB_TBL` 545/405, `ART_TBL` 545/149. Hinter den Wurzeleinträgen stehen alte Records als Reste.
+
+**Overflow über 126 Slots:** `ART_TBL` braucht 206 Slots und nutzt die feste Leafseite 15 (Slots 1–126) und Seite 233 (Slots 1–80). Das zweite `u32` im Leafkopf ist der Index der vorigen Seite (0 bei der festen). Auf der Systemseite stehen bei `0x08` der Index der letzten Leafseite und bei `0x0C` die Seitenzahl. `overflow_ref` im Record nennt die jeweilige Seite.
+
+**Freilisten:** Ab `0x18` enthält die Systemseite je Größenklasse einen Listenkopf `(u32 Seite, u16 Slot, u16 Anzahl)` für freie Slotbereiche: 1, 2, 3–4, 5–8, 9–16, 17–32, 33–64, 65–128 Slots bei `0x18`, `0x20`, …, `0x50`. Belegt sind die Längen 1, 3, 5, 6, 8, 9, 24, 27, 30, 36, 46, 48, 64, 118 und 126. Am freien Bereich selbst steht `0x66`, dahinter der Verweis auf den nächsten Bereich derselben Klasse im gleichen Format (0 = Ende). SAPE bis 0.9.0 kannte nur `0x48`/`0x50` und lag bei 63, 64 und höchstens 32 freien Slots falsch.
+
+**Felder:** `RYR` ist das Erscheinungsjahr + 1 (1 = unbekannt), `TRN` die Tracknummer + 1, beides an 1412 Tracks geprüft. `BTR` ist trotz verschiedener Bitraten (112/128/160 kbps) immer 1, also nicht die Bitrate.
+
+**Vergleich mit dem Writer** bei gleicher Trackmenge: Inhalt und Seitenaufteilung aller 16 Gruppentabellen sind gleich. Abweichungen gibt es nur in drei Sortiertabellen: `Goran Bregović` und `Toño Rosario` stehen in `ART_SRT` (und `Toño Rosario` in `PTH_SRT`) etwas weiter hinten, als die Akzentregel von SAPE ergibt. In `FPT_SRT` fehlt bei Engine Prime der eine Pfad mit 290 Zeichen (der längste vorhandene hat 228); SAPE schreibt ihn.
+
+**FLAC:** Engine Prime wandelt FLAC nicht um und nimmt es nicht in `DENONDJ2` auf. Ein Export mit 1343 FLACs ergab eine vollständige `Engine Library`, aber 0 Legacy-Tracks und eine leere `.dpl`.
 
 ### `3.egi`: Seitenketten und geteilte Blobs
 
@@ -1224,7 +1248,7 @@ Belegte Erzeugungsregeln:
 - Property-Mastertexte (`ART_MST`, `ALB_MST`, `PTH_MST`, `CMM_MST`, `MSK_MST`, `FNM_MST`, `GNR_MST`, `LBL_MST`) enden mit vier Nullbytes (`UTF-16LE` + `\0\0\0\0`). `MSC_TITLE` enthält exakt die UTF-16-Bytes ohne Terminator. Blob-Records sind auf 8 Byte ausgerichtet; die Master-Metadatenfelder `+0x70/+0x74/+0x78/+0x7C` beschreiben letzte Seite, Seitenzahl, Belegung der letzten Seite und Blobanzahl.
 - Die `*_SRT`-Sortierung ignoriert führende englische Artikel (`The`, `A`, `An`), führende und nachgestellte Leerzeichen, Groß-/Kleinschreibung und Akzente (NFD). Für die Gruppierung werden Artikel und Groß-/Kleinschreibung ebenfalls ignoriert, **nachgestellte Leerzeichen bleiben aber signifikant**; deshalb sind `Oasis` und `Oasis ` zwei `ART_SRT`-Records. `CMM_SRT` sortiert akzent- und groß-/kleinschreibungsunabhängig, aber ohne Artikel-/Leerzeichenbehandlung; `FPT_SRT` und alle `*_UNQ_SRT` werden roh (case-sensitiv) sortiert. Die Gruppierung der SRT-Tabellen verwendet denselben Artikel-/Case-Schlüssel, die der UNQ-Tabellen exakt.
 - Für Eigenschaftstabellen werden die Master-IDs in Reihenfolge des ersten Auftretens der Tracks vergeben; `MSC_TITLE`, `MSC_MEMO` und `MSC_ISFILE` verwenden die Legacy-ID. Die Sortiertabellen referenzieren bei `ART/ALB/PTH/CMM/MSK/FNM/GNR/LBL` die Master-IDs, bei `TTL/TTB/FPT` die Track-IDs.
-- Gruppentabellen sind nach Wert sortiert; IDs innerhalb einer Gruppe aufsteigend. `BPM_TBL` verwendet `round(BPM)+1`, `DRT_TBL` das EGI-Dauerfeld (`round(Sekunden)+1`), `DAD_TBL` das gepackte Datum. Overflow-Listen werden fortlaufend ab Slot 1 in 129-Byte-Slots mit Kapazitätsklassen 1/3/9/27 abgelegt; die Systemseite enthält bei kontiguierlicher Belegung nur den Schlussverweis (bei Startslot >64 bei `0x48`, sonst `0x50`) und keine Lücken-Einträge.
+- Gruppentabellen sind nach Wert sortiert; IDs innerhalb einer Gruppe aufsteigend. `BPM_TBL` verwendet `round(BPM)+1`, `DRT_TBL` das EGI-Dauerfeld (`round(Sekunden)+1`), `DAD_TBL` das gepackte Datum. Overflow-Listen werden fortlaufend ab Slot 1 in 129-Byte-Slots mit Kapazitätsklassen 1/3/9/27/81 abgelegt; reicht eine Seite nicht, folgen weitere ab `2.egi`-Index 115. Die Systemseite führt den freien Rest jeder Seite in der Freiliste seiner Größenklasse.
 - `3.egi` beginnt für die zwölf Masterpools auf den festen Seiten 1–12 und für die Playlist-Verwaltung auf Seite 13. Weitere Seiten werden ab 14 in Master-Reihenfolge, zuletzt für die Verwaltung, vergeben. Blob-Records werden auf 8 Byte gepaddet. Die Playlist-Verwaltung enthält je Playlist einen 12-Byte-Konstantblob; `1.egi` Index 66 verweist per Offset/8 darauf, Index 67 enthält die Metadaten. Die 2.egi-Info-Seiten werden derzeit statisch aus dem 7-Track-Referenzlayout übernommen.
 - `sape_mcx_export.py` bildet SAPE-Analysewerte auf `.mmp` ab: `grid_start_ms = erster_SAPE_Downbeat − 4 Perioden`, die `BEAT`-Liste beginnt am ersten Downbeat, `CUEB = round(BPM·10)`, `CUEP = round(Cue·900)`, `WAVE` ist der Mittelwert der drei SAPE-Bänder, `WVCL` die kanalweise Anordnung der SAPE-Übersicht. Hot Cues bleiben `-1`. Ohne frische Analyse wird bei vorhandenem Tag-BPM ein Grid ab 0 erzeugt; ohne BPM wird keine `.mmp` geschrieben.
 - Dateinamen werden aus dem Quell-Basisnamen gebildet; Ordner werden nach den Regeln aus den Referenzen bereinigt (Bucket aus dem ersten Zeichen des Künstlers bzw. `#etc`, `Unknown`/`Unknown Album`, `.`/`:`/`/`/`\` usw. → `_`, Leerzeichen am Ordnerende → `_`). Kollisionen erhalten ` (n)`; die Legacy-IDs werden nach relativen Pfaden vergeben.
@@ -1292,12 +1316,12 @@ Erledigt:
 Offen:
 
 1. Die Bedeutung von `4.egi` und die Struktur des Ngram-Suchindex (`1.egi` Index 64 mit 277 Leaves, Info-Leafseiten in `2.egi`) vollständig klären. Der Writer lässt den Suchindex derzeit leer und erzeugt `4.egi` nicht; offen ist, ob der MCX8000 die Indizes für Suche/Browsing zwingend braucht.
-2. Den nativen Export auf einem echten MCX8000 prüfen: Wiedergabe, Beatgrid/Bar-Anzeige, Cue, Sortierbrowsing, Playlist-Reihenfolge und Verhalten mit leerem Suchindex/ohne `4.egi`. Dabei die Systemseiten-Lückenlogik und die `0x48`/`0x50`-Schwelle verifizieren.
-3. Kapazitätsgrenzen jenseits der belegten Umfänge implementieren/testen: mehr als 2046 Pointer-Records je Mastertabelle, mehr als 126 Overflow-Slots, mehr als 682 Gruppenrecords und mehr als 277 Ngram-Leaves. Aktuell bricht der Writer dort kontrolliert ab.
+2. Den nativen Export auf einem echten MCX8000 prüfen: Wiedergabe, Beatgrid/Bar-Anzeige, Cue, Sortierbrowsing, Playlist-Reihenfolge und Verhalten mit leerem Suchindex/ohne `4.egi`. Dabei auch eine Bibliothek mit mehr als 682 Tracks prüfen.
+3. Mehr als 2046 Pointer-Records je Mastertabelle (also Tracks) implementieren/testen; dafür fehlt eine Referenz, der Writer bricht dort kontrolliert ab.
 4. Label, Erscheinungsjahr, Tracknummer und Datei-Kommentar aus Audiotags in SAPE übernehmen; derzeit werden Label/Jahr/Tracknummer neutral gehalten und der Kommentar mit SAPE-Notizen gefüllt.
 5. Die statisch übernommenen 2.egi-Info-Seiten und den Standard-Genrebaum (`GNR_UNQ_USR_SRT`) durch passend erzeugte Daten ersetzen oder belegen, dass die Engine sie nicht auswertet.
 6. Die fünf Tracks klären, die nur in `Engine Library/Music` liegen und im Legacy-Export fehlen.
-7. Die noch unsicheren `MSC_MST`-Felder (PBC, RYR, BTR) und die Bedeutung von `0.egi`-Feldern wie `0x58` durch gezielte Metadatenänderungen isolieren.
+7. Die noch unsicheren `MSC_MST`-Felder (PBC, BTR) und die Bedeutung von `0.egi`-Feldern wie `0x58` durch gezielte Metadatenänderungen isolieren.
 8. Gespeicherte Loops: Engine Prime schreibt in die `.mmp`/`.mwv` keine Loops. Das Gerät legt in seiner eigenen Memo-Datei Deck-Zustand ab, darunter `A1ID`, `B1ID`, `LPP1`, `LPP2`, `LP1B`. Gesehen (16.12.2026, „Wir sind Helden – Von hier an blind.mwv“, kein Loop gesetzt): `A1ID = B1ID = 3`, `LPP1 = LPP2 = LP1B = 0`, `PTCH = 0xfffffdbb`, `PRNG = 100`, `KADJ = 0`. Vermutung: `LPP1`/`LPP2` = Loop-Anfang/-Ende in 900-Hz-Ticks, `LP1B` = aktiv bzw. Beats. Klären: am Gerät einen 4-Beat-Loop setzen, Stick lesen, dann einen zweiten mit anderer Länge. Erst dann schreibt SAPE seine Loops (Tabelle `loops`, ein Loop pro Track) auf den Stick.
 
 Seit SAPE 0.8.0 geht ein von Hand gesetzter Main Cue (`tracks.cue`, NULL = automatischer Cue der Analyse) als `CUEP = round(Cue·900)` auf den Stick.

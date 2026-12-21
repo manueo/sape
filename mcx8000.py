@@ -453,9 +453,28 @@ class _Library:
         return list(struct.unpack_from(f'<{needed}I', page, start + 1))
 
     def group_records(self, name: str) -> list[dict]:
-        """Read a 24-byte group table (``*_TBL``) including overflow IDs."""
-        entry = self.catalog[name]
-        page = self.egi1.page(entry.data_page)
+        """Read a 24-byte group table (``*_TBL``) including overflow IDs.
+
+        Above 682 records the catalog page is a root of ``(leaf page index, last value)``
+        entries; the header's third value is the last leaf.
+        """
+        page = self.egi1.page(self.catalog[name].data_page)
+        tail, count = struct.unpack_from('<2I', page, 8)
+        if not tail:
+            return self._group_leaf(page, name)
+        if 16 + 8 * count > PAGE_SIZE:
+            raise LegacyFormatError(f'{name}: zu viele Blattseiten ({count})')
+        leaves = [struct.unpack_from('<I', page, 16 + 8 * i)[0] for i in range(count)] + [tail]
+        out = []
+        for i, index in enumerate(leaves):
+            leaf = self.egi1.page(index + 1)
+            links = (leaves[i - 1] if i else 0, leaves[i + 1] if i + 1 < len(leaves) else 0)
+            if struct.unpack_from('<2I', leaf, 0) != links:
+                raise LegacyFormatError(f'{name}: Blattkette ist beschädigt (Seite {index})')
+            out += self._group_leaf(leaf, name)
+        return out
+
+    def _group_leaf(self, page: bytes, name: str) -> list[dict]:
         count = struct.unpack_from('<I', page, 12)[0]
         if 16 + 24 * count > PAGE_SIZE:
             raise LegacyFormatError(f'{name}: zu viele Records ({count})')
