@@ -39,7 +39,7 @@ Benötigt `numpy` (in der App enthalten) und **FFmpeg** zum Dekodieren: `brew in
 
 **Eigenständige App:** **INSTALL.command** doppelklicken. Sucht Python 3.10+, baut mit PyInstaller in einer temporären Umgebung eine eigenständige `SAPE.app` (Python, Qt und numpy enthalten) und installiert sie nach `~/Applications`. Die vorherige App wird gesichert, die Bibliothek bleibt. Bietet die FFmpeg-Installation über Homebrew an.
 
-**GitHub Actions:** Der Workflow *Build macOS apps* (manuell oder bei `v*`-Tags) baut ZIPs für arm64 und x86_64; bei einem `v*`-Tag hängt er sie an ein GitHub-Release. Ad-hoc signiert, **nicht notarisiert**. FFmpeg ist nicht enthalten.
+**GitHub Actions:** Der Workflow *Build macOS apps* (manuell oder bei `v*`-Tags) baut ZIPs für arm64 und x86_64; bei einem `v*`-Tag veröffentlicht er sie als GitHub-Release. Fehlte ein Runner, baut ein manueller Lauf (*Run workflow*, z. B. `arch` = `arm64`, `release_tag` = `v1.0.0`) diesen Tag und hängt die fehlende App an sein Release. Ad-hoc signiert, **nicht notarisiert**. FFmpeg ist nicht enthalten.
 
 **Linux / manuell:**
 
