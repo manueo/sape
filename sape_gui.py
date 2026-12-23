@@ -1835,7 +1835,8 @@ class MainWindow(QMainWindow):
     def about(self):
         QMessageBox.about(self, 'Über SAPE', f'<b>SAPE {VERSION}</b><br>Standalone Player Engine<br><br>'
                           'Bibliothek, Analyse und USB-Export für den Denon MCX8000.<br>'
-                          'Änderungen: Hilfe → Änderungen oder Klick auf die Version oben links.')
+                          'Änderungen: Hilfe → Änderungen oder Klick auf die Version oben links.<br><br>'
+                          'Open Source unter der MIT-Lizenz: github.com/manueo/sape')
 
     # ----- data -----
     def refresh(self, first=False):

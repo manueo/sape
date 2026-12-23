@@ -6,7 +6,7 @@
 
 Denon unterstützt den MCX8000 in der aktuellen Software nicht mehr. SAPE ist ein lokaler Ersatz: native Mac-App (Qt) mit Musikbibliothek, Track-Analyse wie in Engine Prime (Tempo, Beatgrid, Tonart, Lautheit, Waveform, Cue), Vorhör-Player und Export auf USB-Sticks. Kein Konto, keine Cloud, kein Browser.
 
-> **Stand: 0.9.1 / frühe Entwicklung.** Was sich in welcher Version geändert hat: [CHANGELOG.md](CHANGELOG.md) (in der App: Klick auf die Version oben links oder *Hilfe → Änderungen*). Bibliothek, Analyse und der portable Export (Audiodateien + M3U8) funktionieren. Das native MCX8000-Format (DENONDJ2) wurde anhand echter Referenzsticks analysiert (siehe [analytic.md](analytic.md)); Reader und Writer für den Kern (`.dpl`, `.mmp`, `0.egi`–`3.egi`) sind eingebaut. Der native Export und die Stick- und Dateiansicht sind jetzt in der App nutzbar. Der Ngram-Suchindex und `4.egi` werden noch nicht erzeugt. Erster Test auf einem echten MCX8000: Stick, Tracks und Playlists werden erkannt, und die Wellenform ist sofort beim Laden da, bei WAV und MP3.
+> **Stand: 1.0.0 / stabil.** Was sich in welcher Version geändert hat: [CHANGELOG.md](CHANGELOG.md) (in der App: Klick auf die Version oben links oder *Hilfe → Änderungen*). Bibliothek, Analyse, Player, der portable Export (Audiodateien + M3U8) und der native MCX8000-Export funktionieren. Getestet auf einem echten MCX8000: Stick, Tracks und Playlists werden erkannt, und die Wellenform ist sofort beim Laden da, bei WAV und MP3. Das native Format (DENONDJ2) wurde anhand echter Referenzsticks analysiert, siehe [analytic.md](analytic.md). Noch offen: [Was als Nächstes kommt](#was-als-nächstes-kommt).
 
 [English README](README.md)
 
@@ -33,11 +33,13 @@ Benötigt `numpy` (in der App enthalten) und **FFmpeg** zum Dekodieren: `brew in
 
 ## Starten und installieren (Mac)
 
+**Download:** Fertige Apps für Apple Silicon (`arm64`) und Intel (`x86_64`) liegen auf der Seite [Releases](https://github.com/manueo/sape/releases/latest). Entpacken und `SAPE.app` nach *Programme* ziehen. SAPE braucht außerdem FFmpeg: `brew install ffmpeg`. Die App ist nicht notarisiert, deshalb blockiert macOS den ersten Start: *Systemeinstellungen → Datenschutz & Sicherheit* öffnen und *Dennoch öffnen* klicken, oder im Terminal `xattr -dr com.apple.quarantine /Applications/SAPE.app` ausführen.
+
 **Aus dem Projektordner – wie TAKT:** **SAPE.app** im Projektordner doppelklicken (lässt sich ins Dock ziehen). Beim ersten Start oder nach geänderten Abhängigkeiten öffnet sich einmal das Terminal mit **Start.command**: Es legt `.venv` an (Python 3.10+), installiert `requirements.txt` und startet SAPE. Danach startet SAPE.app direkt ohne Terminal; Ausgaben landen in `~/Library/Application Support/SAPE/sape.log`. Start.command lässt sich jederzeit direkt doppelklicken, zum Beispiel wenn etwas nicht startet.
 
 **Eigenständige App:** **INSTALL.command** doppelklicken. Sucht Python 3.10+, baut mit PyInstaller in einer temporären Umgebung eine eigenständige `SAPE.app` (Python, Qt und numpy enthalten) und installiert sie nach `~/Applications`. Die vorherige App wird gesichert, die Bibliothek bleibt. Bietet die FFmpeg-Installation über Homebrew an.
 
-**GitHub Actions:** Der Workflow *Build macOS apps* (manuell oder bei `v*`-Tags) baut ZIPs für arm64 und x86_64. Ad-hoc signiert, **nicht notarisiert**. FFmpeg ist nicht enthalten.
+**GitHub Actions:** Der Workflow *Build macOS apps* (manuell oder bei `v*`-Tags) baut ZIPs für arm64 und x86_64; bei einem `v*`-Tag hängt er sie an ein GitHub-Release. Ad-hoc signiert, **nicht notarisiert**. FFmpeg ist nicht enthalten.
 
 **Linux / manuell:**
 
@@ -103,6 +105,15 @@ Alle Tasten in der App: *Hilfe → Tastatur*.
 | Generisch: Audio + M3U8 | Umgesetzt |
 | Denon MCX8000 (native Bibliothek inkl. Analysedaten) | Kern umgesetzt: Reader, Writer für `.dpl`/`.mmp`/`0.egi`–`3.egi`, nativer Export und Stick-Ansicht; Ngram-Suchindex/`4.egi` und Geräteprüfung offen |
 
+## Was als Nächstes kommt
+
+- **Loop-Engine (1.1).** SAPE spielt Loops über 4–32 Beats und speichert einen Loop pro Track, schreibt Loops aber noch nicht auf den Stick: Wie der MCX8000 gespeicherte Loops ablegt, ist noch unbekannt.
+- **Große Sticks am Gerät.** Seit 0.9.1 schafft der native Export bis zu 2046 Tracks. Bibliotheken mit mehr als 682 Tracks sind auf einem echten MCX8000 noch nicht getestet.
+- **Suchindex.** Der Ngram-Suchindex und `4.egi` werden noch nicht erzeugt.
+- **Tags neuer Tracks.** Label, Jahr und Tracknummer aus den Audio-Tags kommen noch nicht auf den Stick.
+
+Fehler und Ideen: [Issues](https://github.com/manueo/sape/issues).
+
 ## Architektur
 
 - `app.py`: Startpunkt (Argumente, Bibliothek, eine Instanz pro Bibliothek)
@@ -155,4 +166,8 @@ Ein zweiter Referenzstand mit einer 609-Track-Playlist ist in [analytic.md](anal
 
 ## Lizenz
 
-Privates Projekt, noch keine Lizenz gewählt („alle Rechte vorbehalten“). Keine Verbindung zu Denon DJ / inMusic.
+[MIT](LICENSE).
+
+SAPE steht in keiner Verbindung zu Denon DJ oder inMusic. Denon DJ, Engine Prime und MCX8000 sind Marken ihrer Inhaber und werden nur genannt, um die Kompatibilität zu beschreiben. Die Formatseiten in `mcx_templates.py` (Tabellenschemas, Katalog, der Standard-Genrebaum) stammen aus einem Export von Engine Prime 1.6.1. SAPE braucht sie, um eine Bibliothek zu schreiben, die der MCX8000 liest; sie enthalten keinen Programmcode.
+
+SAPE ist ein persönliches Projekt. Issues und Pull Requests sind willkommen, Support ist aber nicht versprochen.

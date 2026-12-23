@@ -2,6 +2,14 @@
 
 Die neueste Version steht oben. In der App: Klick auf die Versionsnummer oben links oder *Hilfe → Änderungen*.
 
+## 1.0.0 · 23.12.2026
+
+**Version 1.0 und Open Source**
+- SAPE steht jetzt unter der MIT-Lizenz und liegt öffentlich auf GitHub: github.com/manueo/sape
+- Fertige Apps für Apple Silicon und Intel gibt es auf der Releases-Seite. Die README erklärt, wie man die nicht notarisierte App beim ersten Start freigibt.
+- Die README sagt jetzt, was als Nächstes kommt. Als Erstes die Loop-Engine, geplant für 1.1.
+- Sonst keine Änderungen gegenüber 0.9.1.
+
 ## 0.9.1 · 21.12.2026
 
 **Große Bibliotheken auf dem MCX8000-Stick**

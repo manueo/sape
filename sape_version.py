@@ -1,2 +1,2 @@
 """SAPE's version: the one place to change it. CHANGELOG.md starts with the same number."""
-VERSION = '0.9.1'
+VERSION = '1.0.0'
